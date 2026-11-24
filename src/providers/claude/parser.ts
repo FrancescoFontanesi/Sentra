@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   asNum,
   asObj,
@@ -16,6 +17,8 @@ import {
 export interface ClaudeTranscriptContext {
   agentId?: string;
   parentSessionId?: string;
+  /** Opt-in audit-only extraction (`api-request-shape` tool/system footprint, scalar routing params). */
+  extractAuditDetails?: boolean;
 }
 
 export interface ClaudeParseResult {
@@ -75,6 +78,19 @@ const IGNORED_TYPES = new Set([
   'last-prompt', 'mode', 'pr-link', 'progress', 'queue-operation', 'session-owner',
   'summary', 'system:informational', 'system:local_command',
 ]);
+
+function canonicalSchemaJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(canonicalSchemaJson).join(',') + ']';
+  const obj = val as JsonObject;
+  return '{' + Object.keys(obj).sort().map((k) => JSON.stringify(k) + ':' + canonicalSchemaJson(obj[k])).join(',') + '}';
+}
+
+function hashStructuralSchema(schema: unknown): string | undefined {
+  const obj = asObj(schema);
+  if (!obj) return undefined;
+  return crypto.createHash('sha256').update(canonicalSchemaJson(obj)).digest('hex');
+}
 
 function extractUsage(raw: unknown): JsonObject | undefined {
   const u = asObj(raw);
@@ -252,11 +268,29 @@ export function parseClaudeTranscriptRecord(
 
   if (rawType === 'api-request') {
     const params = asObj(rec.params);
+    let routingParams: JsonObject | undefined;
+    if (ctx.extractAuditDetails && params) {
+      const thinkingObj = asObj(params.thinking);
+      const betas = Array.isArray(params.betas)
+        ? params.betas.filter((b): b is string => typeof b === 'string')
+        : undefined;
+      const extracted: JsonObject = {
+        ...(asStr(params.model) !== undefined ? { model: asStr(params.model) } : {}),
+        ...(asNum(params.max_tokens) !== undefined ? { maxTokens: asNum(params.max_tokens) } : {}),
+        ...(asStr(thinkingObj?.type) !== undefined ? { thinkingType: asStr(thinkingObj?.type) } : {}),
+        ...(params.context_management !== undefined && params.context_management !== null
+          ? { hasContextManagement: true }
+          : {}),
+        ...(betas && betas.length > 0 ? { betas } : {}),
+      };
+      if (Object.keys(extracted).length > 0) routingParams = extracted;
+    }
     return {
       observations: [makeObs('runtime_evidence', 'api-request', { sessionId, agentId, requestId: asStr(rec.id) }, {
         kind: 'api_request',
         ...pick(rec, ['id', 'shapeHash', 'requestDigest', 'querySource', 'cacheControl']),
         ...(params ? { paramsKeys: Object.keys(params).sort() } : {}),
+        ...(routingParams ? { routingParams } : {}),
       })],
       diagnostics: [],
     };
@@ -264,11 +298,52 @@ export function parseClaudeTranscriptRecord(
 
   if (rawType === 'api-request-shape') {
     const shape = asObj(rec.shape);
+    let auditExtra: JsonObject = {};
+    if (ctx.extractAuditDetails && shape) {
+      const rawTools = Array.isArray(shape.tools) ? shape.tools : [];
+      const tools: JsonObject[] = [];
+      for (const rawT of rawTools) {
+        const tObj = asObj(rawT);
+        if (!tObj) continue;
+        const name = asStr(tObj.name) ?? asStr(tObj.type);
+        if (!name) continue;
+        const isPlaceholder = name === 'DeferredToolPlaceholder';
+        const isDeferred = tObj.defer_loading === true || tObj.deferred === true;
+        const loadingMode = isPlaceholder
+          ? 'placeholder'
+          : isDeferred
+            ? 'deferred'
+            : tObj.defer_loading === false || tObj.input_schema !== undefined || typeof tObj.type === 'string'
+              ? 'eager'
+              : 'unknown';
+        const schemaSha256 = hashStructuralSchema(tObj.input_schema);
+        tools.push({
+          name,
+          loadingMode,
+          schemaBytes: Buffer.byteLength(JSON.stringify(tObj), 'utf8'),
+          ...(schemaSha256 ? { schemaSha256 } : {}),
+        });
+      }
+      const rawSystem = Array.isArray(shape.system) ? shape.system : undefined;
+      const systemBlockBytes = rawSystem
+        ? rawSystem.map((s) =>
+            Buffer.byteLength(typeof s === 'string' ? s : JSON.stringify(s), 'utf8')
+          )
+        : typeof shape.system === 'string'
+          ? [Buffer.byteLength(shape.system, 'utf8')]
+          : undefined;
+      auditExtra = {
+        toolsTotalBytes: Buffer.byteLength(JSON.stringify(rawTools), 'utf8'),
+        tools,
+        ...(systemBlockBytes ? { systemBlockBytes } : {}),
+      };
+    }
     return {
       observations: [makeObs('runtime_evidence', 'api-request-shape', { sessionId, agentId }, {
         kind: 'api_request_shape',
         ...pick(rec, ['shapeHash']),
         shapeKeys: shape ? Object.keys(shape).sort() : [],
+        ...auditExtra,
       })],
       diagnostics: [],
     };

@@ -4,9 +4,13 @@ import path from 'node:path';
 const WIN_EXT = '\\\\?\\';
 const WIN_UNC = '\\\\?\\UNC\\';
 
-const SENSITIVE_FILES = new Set([
+const CREDENTIAL_OR_SECRET_FILES = new Set([
   'auth.json', 'auth.json.lock', 'auth.lock', '.credentials.json', 'credentials.json',
-  'cap_sid', 'installation_id', 'config.toml', 'settings.json', 'settings.json.bak',
+  'cap_sid', 'installation_id',
+]);
+
+const USAGE_BLOCKED_CONFIG_FILES = new Set([
+  'config.toml', 'settings.json', 'settings.json.bak',
 ]);
 
 const SENSITIVE_EXTS = ['.key', '.pem', '.p12', '.pfx', '.sqlite', '.sqlite-wal', '.sqlite-shm', '.db'];
@@ -37,14 +41,33 @@ export const stripRolloutExtension = (filePath: string): string =>
       ? filePath.slice(0, -6)
       : filePath;
 
-export function isSensitivePath(targetPath: string): boolean {
+/** Absolute denylist for credentials, keys, env files, databases, and secret directories. */
+export function isCredentialOrSecretPath(targetPath: string): boolean {
   const parts = normalizeFsPath(targetPath).split(/[\\/]+/).filter(Boolean);
   if (parts.length === 0) return false;
 
   const base = parts[parts.length - 1]!.toLowerCase();
-  if (SENSITIVE_FILES.has(base) || base === '.env' || base.startsWith('.env.')) return true;
+  if (CREDENTIAL_OR_SECRET_FILES.has(base) || base === '.env' || base.startsWith('.env.')) return true;
   if (SENSITIVE_EXTS.some((ext) => base.endsWith(ext))) return true;
   return parts.slice(0, -1).some((seg) => SENSITIVE_DIRS.has(seg.toLowerCase()));
+}
+
+/** Usage-acquisition path guard (ADR-002): blocks credentials/secrets plus config files not read by usage monitors. */
+export function isSensitivePath(targetPath: string): boolean {
+  if (isCredentialOrSecretPath(targetPath)) return true;
+  const parts = normalizeFsPath(targetPath).split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return false;
+  return USAGE_BLOCKED_CONFIG_FILES.has(parts[parts.length - 1]!.toLowerCase());
+}
+
+/** Returns true if `targetPath` is equal to or strictly inside `rootPath` (safe against prefix collisions). */
+export function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const normTarget = normalizeFsPath(path.resolve(targetPath));
+  const normRoot = normalizeFsPath(path.resolve(rootPath));
+  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 /** Symlink/junction-safe walk with realpath cycle detection. */

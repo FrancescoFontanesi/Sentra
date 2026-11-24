@@ -24,7 +24,7 @@ const manifest = JSON.parse(
   fs.readFileSync(manifestPath, 'utf8')
 ) as ExtensionManifest;
 
-test('manifest contains coherent bootstrap metadata and no runtime dependencies', () => {
+test('manifest contains coherent bootstrap metadata and only approved runtime dependencies', () => {
   assert.equal(manifest.name, 'sentra');
   assert.equal(manifest.displayName, 'Sentra');
   assert.equal(manifest.version, '0.0.1');
@@ -32,7 +32,7 @@ test('manifest contains coherent bootstrap metadata and no runtime dependencies'
   assert.equal(manifest.engines.vscode, '^1.101.0');
   assert.deepEqual(manifest.categories, ['Other']);
   assert.equal(manifest.main, './out/src/extension.js');
-  assert.equal(manifest.dependencies, undefined);
+  assert.deepEqual(Object.keys(manifest.dependencies ?? {}), ['smol-toml']);
 });
 
 test('compiled entry point declared in manifest exists', () => {
@@ -40,13 +40,17 @@ test('compiled entry point declared in manifest exists', () => {
   assert.equal(fs.existsSync(entryPoint), true, `Missing entry point: ${entryPoint}`);
 });
 
-test('verify installation command is declared with onStartupFinished activation', () => {
+test('declared commands match onStartupFinished activation and ADR-006 on-demand audit', () => {
   assert.deepEqual(manifest.activationEvents, ['onStartupFinished']);
   const commands = manifest.contributes?.commands ?? [];
   assert.deepEqual(commands, [
     {
       command: 'sentra.verifyInstallation',
       title: 'Sentra: Verify Installation',
+    },
+    {
+      command: 'sentra.runHarnessAudit',
+      title: 'Sentra: Run Harness Audit',
     },
   ]);
 });

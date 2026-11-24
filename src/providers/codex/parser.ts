@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   asObj,
   asStr,
@@ -16,6 +17,8 @@ export interface CodexParseContext {
   harnessVersion?: string;
   sessionId?: string;
   parentThreadId?: string;
+  /** Opt-in audit-only extraction (tool schema bytes/hashes, baseInstructionsBytes) to avoid Observatory overhead. */
+  extractAuditDetails?: boolean;
 }
 
 export interface CodexParseResult {
@@ -59,6 +62,19 @@ const IGNORED_EVENTS = new Set([
   'event_msg/user_message', 'event_msg/exec_command_begin', 'event_msg/exec_command_end',
   'event_msg/patch_apply_begin', 'event_msg/patch_apply_end',
 ]);
+
+function canonicalSchemaJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(canonicalSchemaJson).join(',') + ']';
+  const obj = val as JsonObject;
+  return '{' + Object.keys(obj).sort().map((k) => JSON.stringify(k) + ':' + canonicalSchemaJson(obj[k])).join(',') + '}';
+}
+
+function hashStructuralSchema(schema: unknown): string | undefined {
+  const obj = asObj(schema);
+  if (!obj) return undefined;
+  return crypto.createHash('sha256').update(canonicalSchemaJson(obj)).digest('hex');
+}
 
 function pickRateWindow(raw: unknown): JsonObject | undefined {
   const w = asObj(raw);
@@ -114,10 +130,22 @@ export function parseCodexRolloutRecord(
     if (sessionId) ctx.sessionId = sessionId;
     if (parentThreadId) ctx.parentThreadId = parentThreadId;
     const git = asObj(p.git);
+    const baseInstructionsBytes =
+      ctx.extractAuditDetails && p.base_instructions !== undefined && p.base_instructions !== null
+        ? Buffer.byteLength(
+            typeof p.base_instructions === 'string' ? p.base_instructions : JSON.stringify(p.base_instructions),
+            'utf8'
+          )
+        : undefined;
     return emit(
       'lifecycle', 'session_meta',
       { sessionId, threadId: id, parentThreadId: asStr(p.parent_thread_id) },
-      { kind: 'session_meta', ...pick(p, SESSION_META_KEYS), ...(git ? pick(git, ['branch', 'commit_hash']) : {}) },
+      {
+        kind: 'session_meta',
+        ...pick(p, SESSION_META_KEYS),
+        ...(git ? pick(git, ['branch', 'commit_hash']) : {}),
+        ...(baseInstructionsBytes !== undefined ? { baseInstructionsBytes } : {}),
+      },
       timestamp ?? asTs(p.timestamp)
     );
   }
@@ -247,11 +275,50 @@ export function parseCodexRolloutRecord(
       const toolNames = tools
         .map((t) => asStr(asObj(t)?.name) ?? asStr(asObj(asObj(t)?.function)?.name))
         .filter((n): n is string => Boolean(n));
+      let auditExtra: JsonObject = {};
+      if (ctx.extractAuditDetails) {
+        const toolDetails: JsonObject[] = [];
+        for (const rawTool of tools) {
+          const tObj = asObj(rawTool);
+          if (!tObj) continue;
+          const tName = asStr(tObj.name) ?? asStr(asObj(tObj.function)?.name);
+          const nested = Array.isArray(tObj.tools) ? tObj.tools : undefined;
+          if (nested && nested.length > 0) {
+            for (const subRaw of nested) {
+              const subObj = asObj(subRaw);
+              if (!subObj) continue;
+              const subFn = asObj(subObj.function);
+              const subName = asStr(subObj.name) ?? asStr(subFn?.name);
+              if (!subName) continue;
+              const schemaSha256 = hashStructuralSchema(subObj.parameters ?? subObj.input_schema ?? subFn?.parameters);
+              toolDetails.push({
+                name: subName,
+                ...(tName ? { namespace: tName } : {}),
+                schemaBytes: Buffer.byteLength(JSON.stringify(subObj), 'utf8'),
+                ...(schemaSha256 ? { schemaSha256 } : {}),
+              });
+            }
+          } else if (tName) {
+            const fnObj = asObj(tObj.function);
+            const schemaSha256 = hashStructuralSchema(tObj.parameters ?? tObj.input_schema ?? fnObj?.parameters);
+            toolDetails.push({
+              name: tName,
+              schemaBytes: Buffer.byteLength(JSON.stringify(tObj), 'utf8'),
+              ...(schemaSha256 ? { schemaSha256 } : {}),
+            });
+          }
+        }
+        auditExtra = {
+          totalSchemaBytes: Buffer.byteLength(JSON.stringify(tools), 'utf8'),
+          toolDetails,
+        };
+      }
       return emit('runtime_evidence', fullType, { sessionId: ctx.sessionId }, {
         kind: 'additional_tools',
         ...pick(p, ['id', 'role']),
         toolNames,
         toolCount: tools.length,
+        ...auditExtra,
       });
     }
   }
