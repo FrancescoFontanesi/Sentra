@@ -1,9 +1,13 @@
 {
   "name": "sentra",
   "displayName": "Sentra",
-  "description": "Local, passive usage monitoring (Usage Observatory) and deterministic configuration auditing (Harness Auditor) for Codex and Claude Code.",
-  "version": "0.0.1",
+  "description": "Local, passive telemetry, preventive monitoring, and read-only harness auditing for Codex, Claude Code, and Antigravity.",
+  "version": "0.1.0",
   "publisher": "sentra-local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FrancescoFontanesi/Sentra.git"
+  },
   "engines": {
     "vscode": "^1.101.0"
   },
