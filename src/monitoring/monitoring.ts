@@ -1,4 +1,4 @@
-import type { ProviderId } from '../acquisition/types.js';
+import { ALL_PROVIDERS, type ProviderId } from '../acquisition/types.js';
 import type { ObservatorySnapshot, ProviderObservatorySnapshot } from '../observatory/metrics.js';
 import type { ObservatoryHandle } from '../observatory/observatory.js';
 import {
@@ -49,6 +49,7 @@ export class PreventiveMonitor {
   private readonly alertsByProvider: Record<ProviderId, Map<string, PreventiveAlert>> = {
     codex: new Map(),
     claude: new Map(),
+    antigravity: new Map(),
   };
   private readonly snapshots: Record<ProviderId, ProviderMonitoringSnapshot>;
   private readonly signatures: Record<ProviderId, string>;
@@ -73,10 +74,12 @@ export class PreventiveMonitor {
     this.snapshots = {
       codex: Object.freeze({ provider: 'codex', updatedAtMs: initial.updatedAtMs, alerts: Object.freeze([]) as unknown as PreventiveAlert[] }),
       claude: Object.freeze({ provider: 'claude', updatedAtMs: initial.updatedAtMs, alerts: Object.freeze([]) as unknown as PreventiveAlert[] }),
+      antigravity: Object.freeze({ provider: 'antigravity', updatedAtMs: initial.updatedAtMs, alerts: Object.freeze([]) as unknown as PreventiveAlert[] }),
     };
     this.signatures = {
       codex: '[]',
       claude: '[]',
+      antigravity: '[]',
     };
 
     this.evaluateSnapshot(initial, false);
@@ -91,6 +94,7 @@ export class PreventiveMonitor {
       providers: Object.freeze({
         codex: this.snapshots.codex,
         claude: this.snapshots.claude,
+        antigravity: this.snapshots.antigravity,
       }),
     });
   }
@@ -117,7 +121,7 @@ export class PreventiveMonitor {
 
   private evaluateSnapshot(obsSnap: ObservatorySnapshot, notify: boolean): void {
     let anyChanged = false;
-    for (const provider of ['codex', 'claude'] as const) {
+    for (const provider of ALL_PROVIDERS) {
       try {
         if (this.evaluateProvider(provider, obsSnap.providers[provider])) {
           anyChanged = true;

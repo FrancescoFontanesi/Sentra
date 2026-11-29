@@ -70,6 +70,37 @@ export function isPathWithinRoot(targetPath: string, rootPath: string): boolean 
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+const UUID_DB_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$/i;
+
+/**
+ * Narrow ADR-008 exception to the global `.db` denylist: allows read-only access ONLY to
+ * validated Antigravity conversation databases (`conversation_summaries.db` and
+ * `conversations/<uuid>.db`) strictly inside authorized Antigravity roots.
+ */
+export function isAllowedAntigravitySqlitePath(
+  targetPath: string,
+  allowedRoots: readonly string[]
+): boolean {
+  const normTarget = normalizeFsPath(path.resolve(targetPath));
+  for (const root of allowedRoots) {
+    if (!root || !isPathWithinRoot(normTarget, root)) continue;
+    const normRoot = normalizeFsPath(path.resolve(root));
+    const rel = path.relative(normRoot, normTarget);
+    const parts = rel.split(/[\\/]+/).filter(Boolean);
+    if (parts.length === 1 && parts[0]!.toLowerCase() === 'conversation_summaries.db') {
+      return true;
+    }
+    if (
+      parts.length === 2 &&
+      parts[0]!.toLowerCase() === 'conversations' &&
+      UUID_DB_RE.test(parts[1]!)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Symlink/junction-safe walk with realpath cycle detection. */
 export async function walkFilesSafe(
   rootDir: string,

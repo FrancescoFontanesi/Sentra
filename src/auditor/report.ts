@@ -1,6 +1,7 @@
 import os from 'node:os';
-import type { ProviderId } from '../acquisition/types.js';
+import { ALL_PROVIDERS, type ProviderId } from '../acquisition/types.js';
 import { computeFootprintSummary, computeOverlaps } from './analyze.js';
+import { collectAntigravityAudit } from './collect-antigravity.js';
 import { collectClaudeAudit, collectCodexAudit, type CollectedProviderData } from './collect.js';
 import { sanitizeDisplayPath, sanitizeUntrustedScalar } from './readers.js';
 import {
@@ -39,7 +40,9 @@ function finalizeProviderSection(data: CollectedProviderData): ProviderAuditSect
 
   const runtimeStatus: ProviderAuditSection['coverage']['runtimeStatus'] =
     data.runtime.status === 'observed'
-      ? data.provider === 'codex' || (data.runtime.unmatchedShapeRequestsCount ?? 0) > 0
+      ? data.provider === 'codex' ||
+        data.provider === 'antigravity' ||
+        (data.runtime.unmatchedShapeRequestsCount ?? 0) > 0
         ? 'partial'
         : 'observed'
       : data.runtime.status;
@@ -72,14 +75,19 @@ function finalizeProviderSection(data: CollectedProviderData): ProviderAuditSect
 export async function runHarnessAudit(options: AuditOptions = {}): Promise<HarnessAuditReport> {
   const providers: ProviderId[] = options.providers && options.providers.length > 0
     ? [...new Set(options.providers)]
-    : ['codex', 'claude'];
+    : [...ALL_PROVIDERS];
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const auditedAt = new Date(nowMs).toISOString();
 
   const results: Partial<Record<ProviderId, ProviderAuditSection>> = {};
   await Promise.all(
     providers.map(async (p) => {
-      const collected = p === 'codex' ? await collectCodexAudit(options) : await collectClaudeAudit(options);
+      const collected =
+        p === 'codex'
+          ? await collectCodexAudit(options)
+          : p === 'antigravity'
+            ? await collectAntigravityAudit(options)
+            : await collectClaudeAudit(options);
       results[p] = finalizeProviderSection(collected);
     })
   );

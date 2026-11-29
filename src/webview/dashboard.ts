@@ -26,7 +26,7 @@ import {
 } from './components.js';
 import { decodeElement, triggerPulseClass } from './motion.js';
 
-export type AuditScopeChoice = 'both' | 'codex' | 'claude';
+export type AuditScopeChoice = 'all' | 'codex' | 'claude' | 'antigravity';
 
 export class DashboardView {
   private readonly obsTab: HTMLButtonElement;
@@ -53,7 +53,7 @@ export class DashboardView {
 
   private activeView: DashboardViewId = 'observatory';
   private lastProvider: UiProviderId | undefined;
-  private auditScope: AuditScopeChoice = 'both';
+  private auditScope: AuditScopeChoice = 'all';
   private readonly expandedEvidence = new Set<string>();
   private lastVm: DashboardViewModel | undefined;
   private lastAuditSig = '';
@@ -163,11 +163,12 @@ export class DashboardView {
     this.audContainer.style.display = vm.activeView === 'auditor' ? 'flex' : 'none';
 
     // Update single-source-of-truth provider readout (controlled from Sidebar)
-    const isCodex = vm.selectedProvider === 'codex';
-    this.provCodeEl.textContent = isCodex ? 'CDX' : 'CLD';
-    decodeElement(this.provNameEl, isCodex ? 'CODEX' : 'CLAUDE CODE', providerChanged);
+    const CODES: Record<UiProviderId, string> = { codex: 'CDX', claude: 'CLD', antigravity: 'AGY' };
+    const NAMES: Record<UiProviderId, string> = { codex: 'CODEX', claude: 'CLAUDE CODE', antigravity: 'ANTIGRAVITY' };
+    this.provCodeEl.textContent = CODES[vm.selectedProvider];
+    decodeElement(this.provNameEl, NAMES[vm.selectedProvider], providerChanged);
 
-    const otherCode = isCodex ? 'CLD' : 'CDX';
+    const otherCode = CODES[vm.otherProviderAlerts.provider];
     if (vm.otherProviderAlerts.activeCritical > 0) {
       this.provOtherEl.className = 'mark mark--attn';
       this.provOtherEl.textContent = `${otherCode} ×${vm.otherProviderAlerts.activeCritical} CRIT`;
@@ -435,7 +436,7 @@ export class DashboardView {
 
     const isRunning = audit.status === 'running';
     const targetProviders = (): UiProviderId[] =>
-      this.auditScope === 'both' ? ['codex', 'claude'] : [this.auditScope];
+      this.auditScope === 'all' ? ['codex', 'claude', 'antigravity'] : [this.auditScope];
 
     const actionBar = el('div', 'aud-bar');
     const leftActs = el('div', 'row-inline');
@@ -446,9 +447,10 @@ export class DashboardView {
     scopeGrp.setAttribute('role', 'radiogroup');
     scopeGrp.setAttribute('aria-label', 'Audit provider scope');
     for (const s of [
-      { id: 'both' as const, label: 'BOTH' },
+      { id: 'all' as const, label: 'ALL' },
       { id: 'codex' as const, label: 'CODEX' },
       { id: 'claude' as const, label: 'CLAUDE' },
+      { id: 'antigravity' as const, label: 'AGY' },
     ]) {
       const b = createButton(s.label, () => {
         this.auditScope = s.id;
@@ -564,7 +566,13 @@ export class DashboardView {
     this.audContainer.append(kpi);
 
     const isSingle = sum.sections.length === 1;
-    const cols = el('div', isSingle ? 'aud-cols aud-cols--single' : 'aud-cols');
+    const colsClass =
+      isSingle
+        ? 'aud-cols aud-cols--single'
+        : sum.sections.length >= 3
+          ? 'aud-cols aud-cols--three'
+          : 'aud-cols';
+    const cols = el('div', colsClass);
     for (const sec of sum.sections) {
       cols.append(this.renderCompactProviderAudit(sec, isSingle));
     }

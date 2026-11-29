@@ -1,10 +1,20 @@
 import fs from 'node:fs';
-import type { ProviderId } from '../acquisition/types.js';
+import { ALL_PROVIDERS, type ObservationEnvelope, type JsonObject, type ProviderId } from '../acquisition/types.js';
 import {
   ProviderSessionMonitor,
   type SessionRefreshResult,
   type SessionSelection,
 } from '../core/session-monitor.js';
+import {
+  resolveAntigravityPaths,
+  type AntigravityDiscoveryOptions,
+} from '../providers/antigravity/discovery.js';
+import {
+  AntigravityQuotaPoller,
+  buildAntigravityQuotaWindowsPayload,
+  type AntigravityQuotaCliOptions,
+  type AntigravityQuotaReadResult,
+} from '../providers/antigravity/quota-cli.js';
 import { resolveClaudePaths, type ClaudeDiscoveryOptions } from '../providers/claude/discovery.js';
 import { resolveCodexHome, type CodexDiscoveryOptions } from '../providers/codex/discovery.js';
 import {
@@ -35,6 +45,7 @@ export interface UsageObservatoryOptions {
   nowMs?: () => number;
   codex?: CodexDiscoveryOptions;
   claude?: ClaudeDiscoveryOptions & { checkPidLiveness?: boolean };
+  antigravity?: AntigravityDiscoveryOptions & { quota?: AntigravityQuotaCliOptions };
   /** Test seam to inject custom monitors without mocking filesystem/OS state. */
   monitors?: Partial<Record<ProviderId, ProviderSessionMonitor>>;
 }
@@ -78,6 +89,9 @@ export class UsageObservatory {
   private readonly claudeQuotaStaleMs: number;
   private readonly codexOpts: CodexDiscoveryOptions;
   private readonly claudeOpts: ClaudeDiscoveryOptions & { checkPidLiveness?: boolean };
+  private readonly agyOpts: AntigravityDiscoveryOptions & { quota?: AntigravityQuotaCliOptions };
+  private readonly agyQuotaPoller: AntigravityQuotaPoller;
+  private lastIngestedAgyQuotaAtMs = -Infinity;
 
   private workspace?: string;
   private workspaceVersion = 0;
@@ -93,6 +107,11 @@ export class UsageObservatory {
     this.workspace = options.workspace;
     this.codexOpts = options.codex ?? {};
     this.claudeOpts = options.claude ?? {};
+    this.agyOpts = options.antigravity ?? {};
+    this.agyQuotaPoller = new AntigravityQuotaPoller({
+      ...this.agyOpts.quota,
+      nowMs: this.nowMs,
+    });
 
     this.monitors = {
       codex:
@@ -111,6 +130,14 @@ export class UsageObservatory {
           selectionPolicy: 'activity_first',
           nowMs: this.nowMs,
         }),
+      antigravity:
+        options.monitors?.antigravity ??
+        new ProviderSessionMonitor('antigravity', {
+          ...this.agyOpts,
+          workspace: this.workspace,
+          selectionPolicy: 'activity_first',
+          nowMs: this.nowMs,
+        }),
     };
 
     const initTs = this.nowMs();
@@ -118,10 +145,12 @@ export class UsageObservatory {
     this.snapshots = {
       codex: createInitialProviderSnapshot('codex', initTs),
       claude: createInitialProviderSnapshot('claude', initTs),
+      antigravity: createInitialProviderSnapshot('antigravity', initTs),
     };
     this.signatures = {
       codex: snapshotChangeSignature(this.snapshots.codex, this.claudeQuotaStaleMs),
       claude: snapshotChangeSignature(this.snapshots.claude, this.claudeQuotaStaleMs),
+      antigravity: snapshotChangeSignature(this.snapshots.antigravity, this.claudeQuotaStaleMs),
     };
   }
 
@@ -145,6 +174,7 @@ export class UsageObservatory {
       providers: {
         codex: this.snapshots.codex,
         claude: this.snapshots.claude,
+        antigravity: this.snapshots.antigravity,
       },
     };
   }
@@ -165,14 +195,13 @@ export class UsageObservatory {
     if (this.disposed || workspace === this.workspace) return;
     this.workspace = workspace;
     this.workspaceVersion += 1;
-    this.monitors.codex.setWorkspace(workspace);
-    this.monitors.claude.setWorkspace(workspace);
+    for (const p of ALL_PROVIDERS) this.monitors[p].setWorkspace(workspace);
     if (this.started) void this.refreshAll();
   }
 
   async refreshAll(): Promise<ObservatorySnapshot> {
     if (this.disposed) return this.getSnapshot();
-    await Promise.all([this.refreshProvider('codex'), this.refreshProvider('claude')]);
+    await Promise.all(ALL_PROVIDERS.map((p) => this.refreshProvider(p)));
     return this.getSnapshot();
   }
 
@@ -207,6 +236,7 @@ export class UsageObservatory {
     if (this.disposed) return;
     this.disposed = true;
     this.started = false;
+    this.agyQuotaPoller.dispose();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -218,8 +248,39 @@ export class UsageObservatory {
     if (provider === 'codex') {
       return fs.existsSync(resolveCodexHome(this.codexOpts));
     }
+    if (provider === 'antigravity') {
+      const { roots, configDir } = resolveAntigravityPaths(this.agyOpts);
+      return roots.some((r) => fs.existsSync(r)) || fs.existsSync(configDir);
+    }
     const { configDir, claudeJsonPath } = resolveClaudePaths(this.claudeOpts);
     return fs.existsSync(configDir) || fs.existsSync(claudeJsonPath);
+  }
+
+  private ingestAntigravityQuotaIfNew(res: AntigravityQuotaReadResult | undefined): boolean {
+    if (!res || res.observedAtMs <= this.lastIngestedAgyQuotaAtMs) return false;
+    this.lastIngestedAgyQuotaAtMs = res.observedAtMs;
+    const obs: Array<ObservationEnvelope<JsonObject>> = res.groups.map((g) => ({
+      provider: 'antigravity',
+      category: 'usage_snapshot',
+      eventType: 'antigravity_quota_group',
+      nativeIds: {},
+      timestamp: res.observedAtMs,
+      source: {
+        path: 'agy:/quota',
+        logicalKey: `antigravity:quota:${g.groupKey}`,
+        kind: 'cli_quota',
+        compressed: false,
+        generation: 1,
+      },
+      position: { kind: 'document', fieldPath: `command.data.groups.${g.groupKey}` },
+      payload: {
+        groupKey: g.groupKey,
+        groupName: g.name,
+        windows: buildAntigravityQuotaWindowsPayload(g),
+      },
+    }));
+    this.monitors.antigravity.reconcileExternalObservations(obs);
+    return true;
   }
 
   private async executeProviderRefresh(provider: ProviderId): Promise<void> {
@@ -257,9 +318,27 @@ export class UsageObservatory {
 
       const now = this.nowMs();
       const providerAvailable = res.selection.sessionId !== undefined || this.isProviderAvailable(provider);
+      let quotaIngested = false;
+      if (provider === 'antigravity' && providerAvailable) {
+        quotaIngested = this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest());
+        // Non-blocking background CLI poll gated by 5-minute TTL + error backoff.
+        void this.agyQuotaPoller.maybePoll(() => {
+          if (this.disposed) return;
+          if (this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest())) {
+            const qNow = this.nowMs();
+            const sel = this.lastSelections.antigravity ?? res.selection;
+            const qSnap = computeProviderMetrics('antigravity', monitor.currentState, sel, qNow, {
+              providerAvailable: true,
+              claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+            });
+            this.publishIfChanged('antigravity', qSnap, qNow);
+          }
+        });
+      }
       const prev = this.snapshots[provider];
       const prevSel = this.lastSelections[provider];
       const isUnchangedIdle =
+        !quotaIngested &&
         prev.identity.status !== 'initializing' &&
         prev.identity.status !== 'error' &&
         !res.switched &&

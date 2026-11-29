@@ -21,6 +21,7 @@ import type {
 import {
   extractRawUsage,
   hasPositiveConsumption,
+  normalizeAntigravityUsage,
   normalizeClaudeUsage,
   normalizeCodexUsage,
 } from './normalize.js';
@@ -100,7 +101,11 @@ function canonicalJson(val: unknown): string {
 
 // Use lineNumber for both byte_range and logical_line so `.jsonl` -> `.jsonl.zst` stays idempotent.
 const positionKey = (pos: SourcePosition): string =>
-  pos.kind === 'byte_range' || pos.kind === 'logical_line' ? `l:${pos.lineNumber}` : `d:${pos.fieldPath ?? ''}`;
+  pos.kind === 'byte_range' || pos.kind === 'logical_line'
+    ? `l:${pos.lineNumber}`
+    : pos.kind === 'sqlite_row'
+      ? `s:${pos.table}:${pos.rowIndex}`
+      : `d:${pos.fieldPath ?? ''}`;
 
 const sessionKey = (provider: ProviderId, nativeId: string): string => `${provider}:${nativeId}`;
 
@@ -231,6 +236,20 @@ function resolveInferenceKeys(obs: ObservationEnvelope<JsonObject>): { primaryKe
   if (obs.provider === 'codex') {
     const respId = obs.nativeIds.responseId;
     return respId ? { primaryKey: `codex:resp:${respId}`, aliasKeys: [] } : { aliasKeys: [] };
+  }
+  if (obs.provider === 'antigravity') {
+    const convId = obs.nativeIds.conversationId ?? obs.nativeIds.sessionId;
+    const stepKey =
+      convId && obs.nativeIds.stepIndex !== undefined
+        ? `antigravity:step:${convId}:${obs.nativeIds.stepIndex}`
+        : undefined;
+    if (obs.nativeIds.responseId) {
+      return {
+        primaryKey: `antigravity:resp:${obs.nativeIds.responseId}`,
+        aliasKeys: stepKey ? [stepKey] : [],
+      };
+    }
+    return stepKey ? { primaryKey: stepKey, aliasKeys: [] } : { aliasKeys: [] };
   }
   const aliases: string[] = [];
   if (obs.nativeIds.requestId) aliases.push(`claude:req:${obs.nativeIds.requestId}`);
@@ -409,8 +428,20 @@ function resolveObservationSession(
     return sub;
   }
 
+  if (obs.provider === 'antigravity' && obs.nativeIds.parentThreadId && obs.nativeIds.parentThreadId !== nativeSessionId) {
+    const parent = ensureSession(state, 'antigravity', obs.nativeIds.parentThreadId, obs.source.logicalKey, obs.timestamp, obs.harnessVersion);
+    const sub = ensureSession(state, 'antigravity', nativeSessionId, obs.source.logicalKey, obs.timestamp, obs.harnessVersion);
+    sub.isSubagent = true;
+    sub.agentId = obs.nativeIds.agentId ?? nativeSessionId;
+    if (obs.nativeIds.agentId) sub.agentType = obs.nativeIds.agentId;
+    linkParentChild(state, parent, sub);
+    const ws = asStr(obs.payload.workspace) ?? asStr(obs.payload.cwd);
+    if (ws && !sub.workspace) sub.workspace = ws;
+    return sub;
+  }
+
   const session = ensureSession(state, obs.provider, nativeSessionId, obs.source.logicalKey, obs.timestamp, obs.harnessVersion);
-  const cwd = asStr(obs.payload.cwd);
+  const cwd = asStr(obs.payload.cwd) ?? asStr(obs.payload.workspace);
   if (cwd && !session.workspace) session.workspace = cwd;
   return session;
 }
@@ -461,6 +492,19 @@ function reconcileLifecycle(
       if (ev === 'turn_aborted') putLifecycle(state, obs, 'turn_aborted', `${pos}:turn_aborted`, session.id);
     } else if (obs.eventType === 'compacted') {
       putLifecycle(state, obs, 'compaction', `${pos}:compacted`, session?.id);
+    }
+    return;
+  }
+
+  if (obs.provider === 'antigravity') {
+    if (obs.eventType === 'user_input' && session) {
+      const turnId = obs.nativeIds.turnId;
+      if (turnId) {
+        const t = ensureTurn(state, 'antigravity', session.id, turnId, obs.source.logicalKey);
+        t.startedAt = earlierTs(t.startedAt, obs.timestamp);
+      }
+    } else if (obs.eventType === 'compaction') {
+      putLifecycle(state, obs, 'compaction', `${pos}:compaction`, session?.id);
     }
     return;
   }
@@ -521,7 +565,12 @@ function reconcileInference(
 ): void {
   const p = obs.payload;
   const cw = session ? scratch.latestContextWindow.get(session.id) : undefined;
-  const tokens = obs.provider === 'codex' ? normalizeCodexUsage(p.usage, cw) : normalizeClaudeUsage(p.usage, cw);
+  const tokens =
+    obs.provider === 'codex'
+      ? normalizeCodexUsage(p.usage, cw)
+      : obs.provider === 'antigravity'
+        ? normalizeAntigravityUsage(p.usage)
+        : normalizeClaudeUsage(p.usage, cw);
 
   if (obs.provider === 'claude') {
     if (asStr(p.actualModel) === '<synthetic>' || (p.isApiErrorMessage === true && !hasPositiveConsumption(tokens))) {
@@ -529,6 +578,7 @@ function reconcileInference(
       return;
     }
   }
+  if (obs.provider === 'antigravity' && !hasPositiveConsumption(tokens)) return;
   if (!tokens) return;
 
   const { primaryKey, aliasKeys } = resolveInferenceKeys(obs);
@@ -547,10 +597,12 @@ function reconcileInference(
     for (const a of aliasKeys) {
       const targetId = state.inferenceAliases[a] ?? (state.inferences[a] ? a : undefined);
       if (targetId && state.inferences[targetId]) {
-        existing =
-          primaryKey.startsWith('claude:msg:') && !targetId.startsWith('claude:msg:')
-            ? migrateInferenceKey(state, targetId, primaryKey)
-            : state.inferences[targetId];
+        const shouldPromote =
+          (primaryKey.startsWith('claude:msg:') && !targetId.startsWith('claude:msg:')) ||
+          (primaryKey.startsWith('antigravity:resp:') && !targetId.startsWith('antigravity:resp:'));
+        existing = shouldPromote
+          ? migrateInferenceKey(state, targetId, primaryKey)
+          : state.inferences[targetId];
         break;
       }
     }
@@ -561,7 +613,12 @@ function reconcileInference(
     if (a !== canonicalId) state.inferenceAliases[a] = canonicalId;
   }
 
-  const model = obs.provider === 'codex' ? (session ? scratch.latestTurnModel.get(session.id) : undefined) : asStr(p.actualModel);
+  const model =
+    obs.provider === 'codex'
+      ? (session ? scratch.latestTurnModel.get(session.id) : undefined)
+      : obs.provider === 'antigravity'
+        ? asStr(p.model)
+        : asStr(p.actualModel);
   const requestedModel = asStr(p.requestedModel);
   const stopReason = typeof p.stopReason === 'string' || p.stopReason === null ? p.stopReason : undefined;
   const turnNativeId = obs.nativeIds.turnId ?? obs.nativeIds.rootTurnId ?? obs.nativeIds.turnPromptId;
@@ -682,6 +739,19 @@ function reconcileSnapshot(
     if (util && Object.keys(util).length > 0) {
       recordQuotaSnapshot(state, scratch, 'claude', 'claude:cached_utilization', util, {
         timestamp: obs.timestamp, isCached: true, sourceKey: obs.source.logicalKey,
+      });
+    }
+  } else if (obs.provider === 'antigravity' && obs.eventType === 'antigravity_quota_group') {
+    const groupKey = asStr(p.groupKey) ?? 'default';
+    const groupName = asStr(p.groupName);
+    const windows = asObj(p.windows);
+    if (windows && Object.keys(windows).length > 0) {
+      recordQuotaSnapshot(state, scratch, 'antigravity', `antigravity:${groupKey}`, windows, {
+        limitId: groupKey,
+        limitName: groupName,
+        timestamp: obs.timestamp,
+        isCached: false,
+        sourceKey: obs.source.logicalKey,
       });
     }
   }

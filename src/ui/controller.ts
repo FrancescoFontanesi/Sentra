@@ -8,7 +8,7 @@ import type { MonitoringSnapshot } from '../monitoring/rules.js';
 import type { ObservatoryHandle } from '../observatory/observatory.js';
 import { SentraUiCore, type StatusBarSink, type WebviewSink } from './core.js';
 import { createNonce, renderWebviewHtml } from './html.js';
-import type { DashboardViewId, UiSurface } from './protocol.js';
+import type { DashboardViewId, UiProviderId, UiSurface } from './protocol.js';
 
 export const SIDEBAR_VIEW_ID = 'sentra.sidebarView';
 export const DASHBOARD_VIEW_TYPE = 'sentra.dashboardPanel';
@@ -49,13 +49,19 @@ export class SentraUiController implements vscode.Disposable {
       },
     };
 
-    const readBudget = (provider: 'codex' | 'claude'): number | null => {
+    const PROVIDER_LABELS: Record<UiProviderId, string> = {
+      codex: 'Codex',
+      claude: 'Claude Code',
+      antigravity: 'Antigravity',
+    };
+
+    const readBudget = (provider: UiProviderId): number | null => {
       const v = vscode.workspace.getConfiguration('sentra').get<number | null>(`contextBudget.${provider}`, null);
       return typeof v === 'number' && Number.isFinite(v) && v >= 1000 ? Math.round(v) : null;
     };
 
-    const promptBudget = async (provider: 'codex' | 'claude', maxTokens: number | null): Promise<void> => {
-      const label = provider === 'codex' ? 'Codex' : 'Claude Code';
+    const promptBudget = async (provider: UiProviderId, maxTokens: number | null): Promise<void> => {
+      const label = PROVIDER_LABELS[provider];
       const current = readBudget(provider);
       const raw = await vscode.window.showInputBox({
         title: `Sentra — Context Budget (${label})`,
@@ -91,7 +97,7 @@ export class SentraUiController implements vscode.Disposable {
       await writeBudget(provider, next);
     };
 
-    const writeBudget = async (provider: 'codex' | 'claude', next: number | null): Promise<void> => {
+    const writeBudget = async (provider: UiProviderId, next: number | null): Promise<void> => {
       try {
         await vscode.workspace
           .getConfiguration('sentra')

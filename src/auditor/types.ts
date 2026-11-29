@@ -404,6 +404,9 @@ export interface AuditOptions {
   codexHome?: string;
   claudeConfigDir?: string;
   claudeJsonPath?: string;
+  antigravityDir?: string;
+  antigravityCliDir?: string;
+  antigravityConfigDir?: string;
   homeDir?: string;
   managedCodexDirs?: string[];
   managedClaudeDirs?: string[];

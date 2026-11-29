@@ -14,6 +14,22 @@ import {
   type ProviderId,
 } from '../acquisition/types.js';
 import {
+  discoverAntigravitySources,
+  resolveAntigravityPaths,
+  type AntigravityDiscoveryOptions,
+} from '../providers/antigravity/discovery.js';
+import {
+  parseAntigravitySqliteStepEnrichment,
+  parseAntigravityTranscriptRecord,
+  type AntigravityParseContext,
+} from '../providers/antigravity/parser.js';
+import {
+  readAntigravityConversationEnrichment,
+  readAntigravitySummaries,
+  type AntigravityDbCursor,
+  type AntigravitySummaryRow,
+} from '../providers/antigravity/sqlite-reader.js';
+import {
   discoverClaudeSources,
   type ClaudeDiscoveryOptions,
 } from '../providers/claude/discovery.js';
@@ -59,6 +75,10 @@ export interface SessionSelection {
   reason: SelectionReason;
   workspace?: string;
   ambiguous: boolean;
+  /** True when parent/subagent roles could not be verified (e.g. Antigravity JSONL-only fallback; P4). */
+  roleUnverified?: boolean;
+  /** Optional per-conversation metadata (parent/agent/workspace) for Antigravity subagent attribution. */
+  conversationMeta?: Record<string, { parentConversationId?: string; agentName?: string; workspace?: string }>;
   candidates: SessionCandidate[];
   sources: DiscoveredSource[];
 }
@@ -103,6 +123,7 @@ const CODEX_TAIL_PEEK_LIMIT = 16;
 const CLAUDE_WORKSPACE_PEEK_LIMIT = 15;
 const CLAUDE_TAIL_PEEK_LIMIT = 16;
 const CLAUDE_SUBAGENT_PEEK_LIMIT = 12;
+const ANTIGRAVITY_TAIL_PEEK_LIMIT = 16;
 const TAIL_PEEK_BYTES = 32 * 1024;
 const MAX_RECENT_QUOTA_SNAPSHOTS = 1000;
 
@@ -288,6 +309,14 @@ function extractClaudeActivityTs(obj: JsonObject): { ts?: number; cwd?: string }
   return { cwd };
 }
 
+function extractAntigravityActivityTs(obj: JsonObject): number | undefined {
+  const type = asStr(obj.type);
+  if (type === 'PLANNER_RESPONSE' || type === 'USER_INPUT' || type === 'CHECKPOINT') {
+    return parseTimestampMs(obj.created_at);
+  }
+  return undefined;
+}
+
 /**
  * Reads only the trailing slice (<= 32 KB) of an uncompressed JSONL file to locate the latest
  * verifiable user/agentic activity timestamp without parsing the full file.
@@ -326,6 +355,12 @@ async function peekLastActivityFromTail(
       if (!obj) continue;
       if (provider === 'codex') {
         const ts = extractCodexActivityTs(obj);
+        if (ts !== undefined) {
+          lastActivityAtMs = ts;
+          break;
+        }
+      } else if (provider === 'antigravity') {
+        const ts = extractAntigravityActivityTs(obj);
         if (ts !== undefined) {
           lastActivityAtMs = ts;
           break;
@@ -930,6 +965,259 @@ export async function selectClaudeSession(
 }
 
 /**
+ * Selects the current Antigravity session across unified (`~/.gemini/antigravity`) and legacy
+ * (`~/.gemini/antigravity-cli`) roots, deduplicated by conversation UUID:
+ * - `activity_first` (Usage Observatory): prioritizes the primary conversation with the most recent
+ *   observed `transcript.jsonl` event timestamp (`created_at`), attributing verified subagents back
+ *   to their parent without ever promoting a subagent to primary.
+ * - `workspace_first` (Harness Auditor): prioritizes matching workspace + recency.
+ * - When SQLite summaries are unavailable (JSONL-only fallback), sets `roleUnverified: true` (P4).
+ */
+export async function selectAntigravitySession(
+  options: AntigravityDiscoveryOptions & {
+    workspace?: string;
+    nowMs?: number;
+    selectionPolicy?: SelectionPolicy;
+    tailCache?: Map<string, TailActivityCacheEntry>;
+  } = {}
+): Promise<SessionSelection> {
+  const nowMs = options.nowMs ?? Date.now();
+  const policy: SelectionPolicy = options.selectionPolicy ?? 'workspace_first';
+  const { roots } = resolveAntigravityPaths(options);
+  const discovered = await discoverAntigravitySources(options);
+
+  const transcripts = discovered.filter((s) => s.kind === 'transcript');
+  const convDbs = discovered.filter((s) => s.kind === 'conversation_db');
+  const summaryDbs = discovered.filter((s) => s.kind === 'summaries_db');
+
+  if (transcripts.length === 0 && convDbs.length === 0) {
+    options.tailCache?.clear();
+    return { provider: 'antigravity', reason: 'none', ambiguous: false, candidates: [], sources: [] };
+  }
+
+  const transcriptById = new Map<string, { s: DiscoveredSource; mtimeMs: number; size: number; ino: bigint }>();
+  for (const s of transcripts) {
+    const id = s.logicalKey.replace(/^antigravity:transcript:/, '');
+    const st = await statMeta(s.path);
+    transcriptById.set(id, { s, ...st });
+  }
+  const dbById = new Map<string, { s: DiscoveredSource; mtimeMs: number }>();
+  for (const s of convDbs) {
+    const id = s.logicalKey.replace(/^antigravity:conversation_db:/, '');
+    const st = await statMeta(s.path);
+    const walSt = await statMeta(`${s.path}-wal`);
+    dbById.set(id, { s, mtimeMs: Math.max(st.mtimeMs, walSt.mtimeMs) });
+  }
+
+  // Prune tail cache entries for removed transcripts.
+  if (options.tailCache) {
+    const livePaths = new Set(transcripts.map((s) => s.path));
+    for (const k of options.tailCache.keys()) {
+      if (!livePaths.has(k)) options.tailCache.delete(k);
+    }
+  }
+
+  // Read summaries DBs (unified + legacy) when SQLite is available.
+  const summaryById = new Map<string, AntigravitySummaryRow>();
+  let anySummariesReadable = false;
+  for (const sdb of summaryDbs) {
+    const res = await readAntigravitySummaries(sdb.path, roots, 60);
+    if (res.available) {
+      anySummariesReadable = true;
+      for (const row of res.rows) {
+        const prev = summaryById.get(row.conversationId);
+        if (!prev || (row.lastModifiedMs ?? 0) > (prev.lastModifiedMs ?? 0)) {
+          summaryById.set(row.conversationId, row);
+        }
+      }
+    }
+  }
+
+  // Collect all known conversation IDs that have at least one readable source.
+  const allIds = new Set<string>([...transcriptById.keys(), ...dbById.keys()]);
+
+  // Identify verified subagents and attribute their activity back to their parent.
+  const subagentsByParent = new Map<string, string[]>();
+  const subActivityByParent = new Map<string, { eventTs?: number; mtimeMs: number }>();
+  const verifiedSubagentIds = new Set<string>();
+
+  for (const id of allIds) {
+    const sum = summaryById.get(id);
+    if (!sum) continue;
+    if (sum.parentConversationId || sum.nestingDepth > 0) {
+      verifiedSubagentIds.add(id);
+      if (sum.parentConversationId) {
+        const list = subagentsByParent.get(sum.parentConversationId) ?? [];
+        list.push(id);
+        subagentsByParent.set(sum.parentConversationId, list);
+
+        const tr = transcriptById.get(id);
+        const db = dbById.get(id);
+        const mtime = Math.max(tr?.mtimeMs ?? 0, db?.mtimeMs ?? 0, sum.lastModifiedMs ?? 0);
+        let eventTs: number | undefined;
+        if (tr) {
+          const tail = await getCachedTailActivity(tr.s.path, tr, 'antigravity', options.tailCache);
+          eventTs = tail.lastActivityAtMs;
+        }
+        const prev = subActivityByParent.get(sum.parentConversationId);
+        const bestEvent =
+          eventTs !== undefined ? Math.max(eventTs, prev?.eventTs ?? -Infinity) : prev?.eventTs;
+        subActivityByParent.set(sum.parentConversationId, {
+          eventTs: bestEvent,
+          mtimeMs: Math.max(mtime, prev?.mtimeMs ?? 0),
+        });
+      }
+    }
+  }
+
+  // Build primary candidate pool (never promoting verified subagents).
+  const rawPrimary: Array<{ id: string; mtimeMs: number; sum?: AntigravitySummaryRow }> = [];
+  for (const id of allIds) {
+    if (verifiedSubagentIds.has(id)) continue;
+    const tr = transcriptById.get(id);
+    const db = dbById.get(id);
+    const sum = summaryById.get(id);
+    const subAct = subActivityByParent.get(id);
+    const mtimeMs = Math.max(
+      tr?.mtimeMs ?? 0,
+      db?.mtimeMs ?? 0,
+      sum?.lastModifiedMs ?? 0,
+      subAct?.mtimeMs ?? 0
+    );
+    rawPrimary.push({ id, mtimeMs, sum });
+  }
+  if (rawPrimary.length === 0) {
+    return { provider: 'antigravity', reason: 'none', ambiguous: false, candidates: [], sources: [] };
+  }
+  rawPrimary.sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
+
+  // Tail-peek top candidate transcripts for observed `created_at` timestamps.
+  const topCandidates = rawPrimary.slice(0, ANTIGRAVITY_TAIL_PEEK_LIMIT);
+  const enriched: Array<
+    SessionCandidate & {
+      active: boolean;
+      workspaceMatch: boolean;
+      recencySource: RecencySource;
+      roleVerified: boolean;
+    }
+  > = [];
+
+  await Promise.all(
+    topCandidates.map(async (item) => {
+      const tr = transcriptById.get(item.id);
+      const db = dbById.get(item.id);
+      const sum = item.sum;
+      const subAct = subActivityByParent.get(item.id);
+      let eventTs: number | undefined;
+      if (tr) {
+        const tail = await getCachedTailActivity(tr.s.path, tr, 'antigravity', options.tailCache);
+        eventTs = tail.lastActivityAtMs;
+      }
+      const candEventTs =
+        eventTs !== undefined && subAct?.eventTs !== undefined
+          ? Math.max(eventTs, subAct.eventTs)
+          : (eventTs ?? subAct?.eventTs);
+      const recencySource: RecencySource =
+        candEventTs !== undefined ? 'observed_event' : 'mtime_fallback';
+      const updatedAtMs = candEventTs ?? item.mtimeMs;
+      const ws = sum?.workspace;
+      const isRunning =
+        sum?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        Boolean(sum?.notFullyIdle) ||
+        nowMs - item.mtimeMs <= ACTIVE_WINDOW_MS;
+
+      enriched.push({
+        sessionId: item.id,
+        workspace: ws,
+        updatedAtMs,
+        recencySource,
+        sourcePath: tr?.s.path ?? db!.s.path,
+        active: isRunning,
+        workspaceMatch: sameWorkspace(ws, options.workspace),
+        roleVerified: anySummariesReadable && sum !== undefined,
+      });
+    })
+  );
+
+  let reason: SelectionReason;
+  let pool: typeof enriched;
+  let ambiguous: boolean;
+
+  if (policy === 'activity_first') {
+    enriched.sort((a, b) => {
+      if (a.recencySource !== b.recencySource) {
+        return a.recencySource === 'observed_event' ? -1 : 1;
+      }
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      if (a.workspaceMatch !== b.workspaceMatch) return a.workspaceMatch ? -1 : 1;
+      return a.sessionId.localeCompare(b.sessionId);
+    });
+    const observedPool = enriched.filter((c) => c.recencySource === 'observed_event');
+    if (observedPool.length > 0) {
+      reason = 'activity_recent';
+      pool = observedPool;
+    } else {
+      reason = 'mtime_fallback';
+      pool = enriched;
+    }
+    ambiguous = isActivityFirstAmbiguous(pool, nowMs);
+  } else {
+    enriched.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.sessionId.localeCompare(b.sessionId));
+    const tiers: Array<[SelectionReason, typeof enriched]> = [
+      ['runtime_workspace', enriched.filter((c) => c.active && c.workspaceMatch)],
+      ['runtime_active', enriched.filter((c) => c.active)],
+      ['workspace_recent', enriched.filter((c) => c.workspaceMatch)],
+      ['most_recent', enriched],
+    ];
+    [reason, pool] = tiers.find(([, list]) => list.length > 0)!;
+    ambiguous =
+      reason === 'runtime_workspace' || reason === 'runtime_active'
+        ? pool.length > 1
+        : pool.length > 1 && pool[0]!.updatedAtMs === pool[1]!.updatedAtMs;
+  }
+
+  const chosen = pool[0]!;
+  const chosenSources: DiscoveredSource[] = [];
+  const conversationMeta: Record<string, { parentConversationId?: string; agentName?: string; workspace?: string }> = {};
+
+  const includeConv = (convId: string, parentConversationId?: string) => {
+    const sum = summaryById.get(convId);
+    conversationMeta[convId] = {
+      ...(parentConversationId ? { parentConversationId } : {}),
+      ...(sum?.agentName ? { agentName: sum.agentName } : {}),
+      ...(sum?.workspace ? { workspace: sum.workspace } : {}),
+    };
+    const tr = transcriptById.get(convId);
+    if (tr) chosenSources.push(tr.s);
+    const db = dbById.get(convId);
+    if (db) chosenSources.push(db.s);
+  };
+
+  includeConv(chosen.sessionId);
+  for (const childId of subagentsByParent.get(chosen.sessionId) ?? []) {
+    includeConv(childId, chosen.sessionId);
+  }
+
+  return {
+    provider: 'antigravity',
+    sessionId: chosen.sessionId,
+    reason,
+    workspace: chosen.workspace,
+    ambiguous,
+    ...(chosen.roleVerified ? {} : { roleUnverified: true }),
+    conversationMeta,
+    candidates: pool.slice(0, 10).map(({ sessionId, workspace, updatedAtMs, recencySource, sourcePath }) => ({
+      sessionId,
+      workspace,
+      updatedAtMs,
+      recencySource,
+      sourcePath,
+    })),
+    sources: chosenSources,
+  };
+}
+
+/**
  * In-memory session-centric monitor for a single provider (Codex or Claude Code).
  * Tracks only the current session (+ its subagents) and provider-scoped quota state;
  * switching sessions discards previous session state so memory never grows unboundedly.
@@ -940,11 +1228,13 @@ export class ProviderSessionMonitor {
   private currentSelection?: SessionSelection;
   private readonly codexHeaderCache = new Map<string, CodexHeaderCacheEntry>();
   private readonly tailActivityCache = new Map<string, TailActivityCacheEntry>();
+  private readonly antigravityDbCursors = new Map<string, AntigravityDbCursor>();
+  private readonly antigravityTurnState = new Map<string, string>();
   private workspace?: string;
 
   constructor(
     public readonly provider: ProviderId,
-    private readonly options: (CodexDiscoveryOptions & ClaudeDiscoveryOptions) & {
+    private readonly options: (CodexDiscoveryOptions & ClaudeDiscoveryOptions & AntigravityDiscoveryOptions) & {
       workspace?: string;
       selectionPolicy?: SelectionPolicy;
       checkPidLiveness?: boolean;
@@ -970,6 +1260,11 @@ export class ProviderSessionMonitor {
     this.workspace = workspace;
   }
 
+  /** Reconciles external account-scoped quota observations (e.g. Antigravity CLI `/quota`). */
+  reconcileExternalObservations(observations: ReadonlyArray<ObservationEnvelope<JsonObject>>): ReconcileSummary {
+    return reconcileObservations(this.state, undefined, observations);
+  }
+
   async refresh(): Promise<SessionRefreshResult> {
     const selection =
       this.provider === 'codex'
@@ -980,12 +1275,19 @@ export class ProviderSessionMonitor {
             headerCache: this.codexHeaderCache,
             tailCache: this.tailActivityCache,
           })
-        : await selectClaudeSession({
-            ...this.options,
-            workspace: this.workspace,
-            nowMs: this.options.nowMs?.(),
-            tailCache: this.tailActivityCache,
-          });
+        : this.provider === 'antigravity'
+          ? await selectAntigravitySession({
+              ...this.options,
+              workspace: this.workspace,
+              nowMs: this.options.nowMs?.(),
+              tailCache: this.tailActivityCache,
+            })
+          : await selectClaudeSession({
+              ...this.options,
+              workspace: this.workspace,
+              nowMs: this.options.nowMs?.(),
+              tailCache: this.tailActivityCache,
+            });
 
     const prevId = this.currentSelection?.sessionId;
     const switched = Boolean(prevId && selection.sessionId !== prevId);
@@ -998,6 +1300,8 @@ export class ProviderSessionMonitor {
       this.state.quotaSnapshots = prevQuotas;
       this.state.latestQuotaByCategory = prevLatestQuota;
       this.cursors = new SourceCursorStore();
+      this.antigravityDbCursors.clear();
+      this.antigravityTurnState.clear();
     }
 
     this.currentSelection = selection;
@@ -1010,8 +1314,53 @@ export class ProviderSessionMonitor {
     const activeSession = selection.sessionId
       ? this.state.sessions[`${this.provider}:${selection.sessionId}`]
       : undefined;
+    const agyRoots =
+      this.provider === 'antigravity' ? resolveAntigravityPaths(this.options).roots : [];
 
     for (const source of selection.sources) {
+      if (this.provider === 'antigravity' && source.kind === 'conversation_db') {
+        const convId = source.logicalKey.replace(/^antigravity:conversation_db:/, '');
+        const meta = selection.conversationMeta?.[convId];
+        const prevCur = this.antigravityDbCursors.get(source.path);
+        const enr = await readAntigravityConversationEnrichment(source.path, agyRoots, prevCur);
+        if (!enr.available) {
+          if (enr.error && enr.error !== 'node_sqlite_unavailable') {
+            diagnostics.push({
+              severity: 'warn',
+              code: 'source_unreadable',
+              provider: 'antigravity',
+              sourcePath: source.path,
+              message: `Antigravity SQLite enrichment skipped (${enr.error})`,
+            });
+          }
+          continue;
+        }
+        if (enr.unchanged) {
+          filesSkippedUnchanged += 1;
+          continue;
+        }
+        filesRead += 1;
+        if (enr.cursor) this.antigravityDbCursors.set(source.path, enr.cursor);
+        const ref = {
+          path: source.path,
+          logicalKey: source.logicalKey,
+          kind: source.kind,
+          compressed: false,
+          generation: 1,
+        };
+        const agyCtx: AntigravityParseContext = {
+          conversationId: convId,
+          parentConversationId: meta?.parentConversationId,
+          agentName: meta?.agentName,
+          workspace: meta?.workspace ?? enr.workspace,
+        };
+        for (const step of enr.steps) {
+          const obs = parseAntigravitySqliteStepEnrichment(step, ref, agyCtx);
+          if (obs) observations.push(obs);
+        }
+        continue;
+      }
+
       if (source.kind === 'subagent_meta' || source.kind === 'runtime_session' || source.kind === 'claude_json_usage') {
         const snap = await readJsonSnapshot(source, this.cursors);
         diagnostics.push(...snap.diagnostics);
@@ -1050,9 +1399,26 @@ export class ProviderSessionMonitor {
               agentId: path.basename(source.path, '.jsonl').replace(/^agent-/, ''),
             }
           : { parentSessionId: selection.sessionId };
+      const agyConvId =
+        this.provider === 'antigravity'
+          ? source.logicalKey.replace(/^antigravity:transcript:/, '')
+          : '';
+      const agyMeta = this.provider === 'antigravity' ? selection.conversationMeta?.[agyConvId] : undefined;
+      const agyCtx: AntigravityParseContext = {
+        conversationId: agyConvId,
+        parentConversationId: agyMeta?.parentConversationId,
+        agentName: agyMeta?.agentName,
+        workspace: agyMeta?.workspace,
+        currentTurnId: this.antigravityTurnState.get(source.logicalKey),
+      };
 
       const res = await readJsonlSource(source, this.cursors, {
         onRecord: (rec, ref) => {
+          if (this.provider === 'antigravity') {
+            if (ref.rereadReason) agyCtx.currentTurnId = undefined;
+            observations.push(...parseAntigravityTranscriptRecord(rec.value, ref, rec.position, agyCtx));
+            return;
+          }
           const parsed =
             this.provider === 'codex'
               ? parseCodexRolloutRecord(rec.value, ref, rec.position, codexCtx)
@@ -1061,6 +1427,9 @@ export class ProviderSessionMonitor {
           diagnostics.push(...parsed.diagnostics);
         },
       });
+      if (this.provider === 'antigravity' && agyCtx.currentTurnId) {
+        this.antigravityTurnState.set(source.logicalKey, agyCtx.currentTurnId);
+      }
       diagnostics.push(...res.diagnostics);
       if (res.skippedUnchanged) {
         filesSkippedUnchanged += 1;

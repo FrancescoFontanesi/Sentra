@@ -26,7 +26,8 @@ import {
 function makeObsSnapshot(
   codexOverrides?: Partial<ProviderObservatorySnapshot>,
   claudeOverrides?: Partial<ProviderObservatorySnapshot>,
-  nowMs = 1_700_000_000_000
+  nowMs = 1_700_000_000_000,
+  antigravityOverrides?: Partial<ProviderObservatorySnapshot>
 ): ObservatorySnapshot {
   return {
     updatedAtMs: nowMs,
@@ -34,6 +35,7 @@ function makeObsSnapshot(
     providers: {
       codex: { ...createInitialProviderSnapshot('codex', nowMs), ...codexOverrides },
       claude: { ...createInitialProviderSnapshot('claude', nowMs), ...claudeOverrides },
+      antigravity: { ...createInitialProviderSnapshot('antigravity', nowMs), ...antigravityOverrides },
     },
   };
 }
@@ -41,9 +43,10 @@ function makeObsSnapshot(
 function makeMonSnapshot(
   codexAlerts: PreventiveAlert[] = [],
   claudeAlerts: PreventiveAlert[] = [],
-  nowMs = 1_700_000_000_000
+  nowMs = 1_700_000_000_000,
+  antigravityAlerts: PreventiveAlert[] = []
 ): MonitoringSnapshot {
-  const mk = (provider: 'codex' | 'claude', alerts: PreventiveAlert[]): ProviderMonitoringSnapshot => ({
+  const mk = (provider: 'codex' | 'claude' | 'antigravity', alerts: PreventiveAlert[]): ProviderMonitoringSnapshot => ({
     provider,
     updatedAtMs: nowMs,
     alerts,
@@ -53,6 +56,7 @@ function makeMonSnapshot(
     providers: {
       codex: mk('codex', codexAlerts),
       claude: mk('claude', claudeAlerts),
+      antigravity: mk('antigravity', antigravityAlerts),
     },
   };
 }
@@ -201,7 +205,11 @@ test('parseWebviewMessage enforces strict allowlist and rejects malformed/untrus
   assert.equal(parseWebviewMessage(null), undefined);
   assert.equal(parseWebviewMessage([]), undefined);
   assert.equal(parseWebviewMessage({ type: 'execCommand', cmd: 'rm -rf' }), undefined);
-  assert.equal(parseWebviewMessage({ type: 'selectProvider', provider: 'antigravity' }), undefined);
+  assert.deepEqual(parseWebviewMessage({ type: 'selectProvider', provider: 'antigravity' }), {
+    type: 'selectProvider',
+    provider: 'antigravity',
+  });
+  assert.equal(parseWebviewMessage({ type: 'selectProvider', provider: 'unknown_provider' }), undefined);
   assert.equal(parseWebviewMessage({ type: 'ready', surface: 'other' }), undefined);
   assert.equal(parseWebviewMessage({ type: 'runAudit', providers: [] }), undefined);
   assert.equal(parseWebviewMessage({ type: 'runAudit', providers: ['codex', 'claude', 'extra'] }), undefined);
@@ -823,7 +831,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   let obsSnap = makeObsSnapshot(codexSnap, claudeSnap, nowMs);
   const monSnap = makeMonSnapshot([], [], nowMs);
   const obsListeners = new Set<() => void>();
-  const budgets: Record<'codex' | 'claude', number | null> = { codex: 200_000, claude: 80_000 };
+  const budgets: Record<'codex' | 'claude' | 'antigravity', number | null> = { codex: 200_000, claude: 80_000, antigravity: null };
   const promptCaps: Array<number | null> = [];
   const sbMessages: HostToWebviewMessage[] = [];
 
@@ -1018,7 +1026,7 @@ test('SentraUiCore applies independent per-provider Context Budgets and updates 
   };
   const obsSnap = makeObsSnapshot(codexSnap, claudeSnap, nowMs);
   const monSnap = makeMonSnapshot([], [], nowMs);
-  const budgets: Record<'codex' | 'claude', number | null> = { codex: 120_000, claude: null };
+  const budgets: Record<'codex' | 'claude' | 'antigravity', number | null> = { codex: 120_000, claude: null, antigravity: null };
   let promptedFor: string | undefined;
 
   const core = new SentraUiCore({
@@ -1108,7 +1116,7 @@ test('setContextBudget pins writes to explicit provider and rejects malformed pr
     }
   );
   const mon = makeMonSnapshot();
-  const written: Array<{ provider: 'codex' | 'claude'; tokens: number | null }> = [];
+  const written: Array<{ provider: 'codex' | 'claude' | 'antigravity'; tokens: number | null }> = [];
   const core = new SentraUiCore({
     observatory: { getSnapshot: () => obs, onDidUpdate: () => () => {}, refresh: async () => obs },
     monitor: { getSnapshot: () => mon, onDidUpdate: () => () => {} },

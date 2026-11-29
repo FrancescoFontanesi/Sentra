@@ -42,6 +42,9 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
       !options?.codexHome &&
       !options?.claudeConfigDir &&
       !options?.claudeJsonPath &&
+      !options?.antigravityDir &&
+      !options?.antigravityCliDir &&
+      !options?.antigravityConfigDir &&
       !options?.homeDir &&
       !options?.managedCodexDirs &&
       !options?.managedClaudeDirs;

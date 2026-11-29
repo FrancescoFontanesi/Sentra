@@ -34,10 +34,18 @@ import type {
 export const DEFAULT_CHART_TARGET_POINTS = 400;
 export const SIDEBAR_RECENT_INFERENCES = 100;
 
+const PROVIDER_ORDER: readonly UiProviderId[] = ['codex', 'claude', 'antigravity'];
+
 const PROVIDER_META: Record<UiProviderId, { label: string; short: string }> = {
   codex: { label: 'Codex', short: 'CDX' },
   claude: { label: 'Claude Code', short: 'CLD' },
+  antigravity: { label: 'Antigravity', short: 'AGY' },
 };
+
+function nextProviderInCycle(selected: UiProviderId): UiProviderId {
+  const idx = PROVIDER_ORDER.indexOf(selected);
+  return PROVIDER_ORDER[(idx + 1) % PROVIDER_ORDER.length]!;
+}
 
 const RULE_LABELS: Record<string, string> = {
   context_pressure: 'Context window nearly full',
@@ -245,7 +253,9 @@ function projectContext(
     ctx.contextWindowTokens === undefined
       ? snap.provider === 'claude'
         ? 'WINDOW N/A · NOT REPORTED BY CLAUDE CODE'
-        : 'WINDOW N/A · NOT OBSERVED'
+        : snap.provider === 'antigravity'
+          ? 'WINDOW N/A · NOT REPORTED BY ANTIGRAVITY'
+          : 'WINDOW N/A · NOT OBSERVED'
       : undefined;
 
   const budget = computeContextBudgetMetrics(ctx, budgetTokens);
@@ -322,23 +332,34 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
   let spendNote: string | undefined;
   let rateLimitNote: string | undefined;
 
-  if (snap.provider === 'codex') {
+  if (snap.provider === 'codex' || snap.provider === 'antigravity') {
     for (const cat of sub.categories ?? []) {
+      const catAlertKey = snap.provider === 'antigravity' ? (cat.limitName ?? cat.categoryKey) : cat.categoryKey;
       for (const w of cat.windows) {
         if (w.lastObservedAtMs !== undefined && (lastObservedAtMs === undefined || w.lastObservedAtMs > lastObservedAtMs)) {
           lastObservedAtMs = w.lastObservedAtMs;
           ageMs = w.ageMs;
         }
-        const label =
-          w.windowMinutes === 300
-            ? '5 hours'
-            : w.windowMinutes === 10080
-              ? '7 days'
+        const winLabel =
+          w.windowMinutes === 300 || w.windowId === '5h'
+            ? '5H'
+            : w.windowMinutes === 10080 || w.windowId === 'weekly'
+              ? 'WEEKLY'
               : w.windowId.toUpperCase();
-        const alertSeverity = quotaAlertSeverityFor(alerts, cat.categoryKey, w.windowId);
+        const label =
+          snap.provider === 'antigravity'
+            ? `${cat.limitName ?? cat.categoryKey} · ${winLabel}`
+            : cat.limitName && (sub.categories?.length ?? 0) > 1
+              ? `${cat.limitName} · ${winLabel}`
+              : w.windowMinutes === 300
+                ? '5 hours'
+                : w.windowMinutes === 10080
+                  ? '7 days'
+                  : w.windowId.toUpperCase();
+        const alertSeverity = quotaAlertSeverityFor(alerts, catAlertKey, w.windowId);
         windows.push({
           id: `${cat.categoryKey}:${w.windowId}`,
-          label: cat.limitName && (sub.categories?.length ?? 0) > 1 ? `${cat.limitName} · ${label}` : label,
+          label,
           category: cat.categoryKey,
           usedPercent: w.usedPercent ?? null,
           remainingPercent: w.remainingPercent ?? null,
@@ -573,7 +594,7 @@ export function buildSidebarViewModel(
   selectedProvider: UiProviderId,
   contextBudgetTokens?: number | null
 ): SidebarViewModel {
-  const otherProvider: UiProviderId = selectedProvider === 'codex' ? 'claude' : 'codex';
+  const otherProvider: UiProviderId = nextProviderInCycle(selectedProvider);
   const snap = obs.providers[selectedProvider];
   const provMon = mon.providers[selectedProvider];
   const projectedAlerts = sortAlerts(provMon.alerts.map(projectAlert));
@@ -619,7 +640,7 @@ export function buildDashboardViewModel(
   auditState: AuditUiState,
   contextBudgetTokens?: number | null
 ): DashboardViewModel {
-  const otherProvider: UiProviderId = selectedProvider === 'codex' ? 'claude' : 'codex';
+  const otherProvider: UiProviderId = nextProviderInCycle(selectedProvider);
   const snap = obs.providers[selectedProvider];
   const provMon = mon.providers[selectedProvider];
   const alerts = sortAlerts(provMon.alerts.map(projectAlert));
@@ -793,7 +814,7 @@ export interface StatusBarState {
  * Never claims unverified runtime activity and never uses color for warnings.
  */
 export function buildStatusBarState(obs: ObservatorySnapshot, mon: MonitoringSnapshot): StatusBarState {
-  const providers: readonly UiProviderId[] = ['codex', 'claude'];
+  const providers: readonly UiProviderId[] = PROVIDER_ORDER;
   let totalCrit = 0;
   let totalWarn = 0;
   let totalNotEval = 0;

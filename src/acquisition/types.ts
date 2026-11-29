@@ -1,11 +1,13 @@
-export type ProviderId = 'codex' | 'claude';
+export type ProviderId = 'codex' | 'claude' | 'antigravity';
+export const ALL_PROVIDERS: readonly ProviderId[] = ['codex', 'claude', 'antigravity'] as const;
 export type ObservationCategory = 'usage_point' | 'usage_snapshot' | 'lifecycle' | 'runtime_evidence';
 export type RereadReason = 'truncated' | 'replaced' | 'compressed';
 
 export type SourcePosition =
   | { kind: 'byte_range'; byteOffset: number; byteLength: number; lineNumber: number }
   | { kind: 'logical_line'; lineNumber: number; decompressedByteOffset: number; decompressedByteLength: number }
-  | { kind: 'document'; fieldPath?: string };
+  | { kind: 'document'; fieldPath?: string }
+  | { kind: 'sqlite_row'; table: string; rowIndex: number };
 
 export interface SourceRef {
   path: string;
@@ -37,6 +39,8 @@ export interface NativeIds {
   callId?: string;
   toolUseId?: string;
   pid?: number;
+  conversationId?: string;
+  stepIndex?: number;
 }
 
 export interface ObservationEnvelope<TPayload = Record<string, unknown>> {

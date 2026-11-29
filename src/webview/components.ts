@@ -7,6 +7,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const PROVIDERS: readonly { id: UiProviderId; name: string; label: string }[] = [
   { id: 'codex', name: 'CODEX', label: 'Codex' },
   { id: 'claude', name: 'CLAUDE CODE', label: 'Claude Code' },
+  { id: 'antigravity', name: 'ANTIGRAVITY', label: 'Antigravity' },
 ];
 
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -97,7 +98,7 @@ export function createButton(
  * `NEXT / CLD` underneath. One provider visible at a time; the name slides out and in along the
  * direction of travel while the indicator moves (Only One Chat timing: 220 ms, cubic-bezier(0.2, 0.8, 0.2, 1)).
  */
-const SI_CODES: Record<UiProviderId, string> = { codex: 'CDX', claude: 'CLD' };
+const SI_CODES: Record<UiProviderId, string> = { codex: 'CDX', claude: 'CLD', antigravity: 'AGY' };
 const SI_SLIDE = { ms: 220, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' } as const;
 
 export class ProviderSelectorWidget {

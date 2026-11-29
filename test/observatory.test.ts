@@ -63,6 +63,7 @@ test('UsageObservatory tracks incremental Codex & Claude sessions, preserves mod
       nowMs: () => clockMs,
       codex: { codexHome },
       claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
+      antigravity: { agyDir: path.join(path.dirname(codexHome), 'no-agy'), agyCliDir: path.join(path.dirname(codexHome), 'no-agy-cli'), configDir: path.join(path.dirname(codexHome), 'no-agy-cfg'), quota: { enabled: false } },
     });
 
     const handle = obs.createHandle();
@@ -164,6 +165,7 @@ test('UsageObservatory prevents concurrent refreshes on same provider, isolates 
     refreshIntervalMs: 0,
     codex: { codexHome: missingRoot },
     claude: { claudeConfigDir: missingRoot, claudeJsonPath: path.join(missingRoot, '.claude.json') },
+    antigravity: { agyDir: missingRoot, agyCliDir: missingRoot, configDir: missingRoot, quota: { enabled: false } },
     monitors: { codex: slowCodexMonitor, claude: failingClaudeMonitor },
   });
 
@@ -200,6 +202,7 @@ test('UsageObservatory prevents concurrent refreshes on same provider, isolates 
     refreshIntervalMs: 50,
     codex: { codexHome: missingRoot },
     claude: { claudeConfigDir: missingRoot, claudeJsonPath: path.join(missingRoot, '.claude.json') },
+    antigravity: { agyDir: missingRoot, agyCliDir: missingRoot, configDir: missingRoot, quota: { enabled: false } },
     monitors: { codex: delayedMonitor },
   });
   let postDisposeEvents = 0;

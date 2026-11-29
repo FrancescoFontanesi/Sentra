@@ -784,13 +784,14 @@ export function evaluateQuotaPressure(
     };
   };
 
-  if (snap.provider === 'codex') {
+  if (snap.provider === 'codex' || snap.provider === 'antigravity') {
     for (const cat of sub.categories ?? []) {
+      const catLabel = snap.provider === 'antigravity' ? (cat.limitName ?? cat.categoryKey) : cat.categoryKey;
       for (const w of cat.windows) {
         alerts.push(
           evalWindow({
-            id: `codex:account:quota_pressure:${cat.categoryKey}:${w.windowId}`,
-            category: cat.categoryKey,
+            id: `${snap.provider}:account:quota_pressure:${cat.categoryKey}:${w.windowId}`,
+            category: catLabel,
             windowId: w.windowId,
             usedPercent: w.usedPercent,
             remainingPercent: w.remainingPercent,

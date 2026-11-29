@@ -859,6 +859,63 @@ export function computeSubscriptionUsage(
     };
   }
 
+  if (provider === 'antigravity') {
+    const entries = Object.values(state.latestQuotaByCategory)
+      .filter((q) => q.provider === 'antigravity')
+      .sort((a, b) => a.categoryKey.localeCompare(b.categoryKey));
+
+    if (entries.length === 0) {
+      return { provider: 'antigravity', scope: 'provider_account', freshness: 'unavailable', categories: [] };
+    }
+
+    let anyExpiredReset = false;
+    let anyStale = false;
+    const categories: CodexQuotaCategory[] = entries.map((q) => {
+      const lastObservedAtMs = toEpochMs(q.lastObservedAt ?? q.firstObservedAt);
+      const ageMs = lastObservedAtMs !== undefined ? Math.max(0, nowMs - lastObservedAtMs) : undefined;
+      if (ageMs !== undefined && ageMs > staleThresholdMs) anyStale = true;
+
+      const windows: QuotaWindowState[] = [];
+      for (const [winKey, rawVal] of Object.entries(q.windows)) {
+        const raw = asObj(rawVal);
+        if (!raw) continue;
+        const usedPercent = asNum(raw.usedPercent);
+        const resetsAtMs = asNum(raw.resetsAtMs);
+        const w = makeQuotaWindow(asStr(raw.windowId) ?? winKey, {
+          usedPercent,
+          resetsAtMs,
+          lastObservedAtMs,
+          nowMs,
+          group: q.limitName ?? q.categoryKey,
+        });
+        if (w.resetPassedWithoutNewObservation) anyExpiredReset = true;
+        windows.push(w);
+      }
+      windows.sort((a, b) => a.windowId.localeCompare(b.windowId));
+
+      return {
+        categoryKey: q.categoryKey,
+        ...(q.limitId !== undefined ? { limitId: q.limitId } : {}),
+        ...(q.limitName !== undefined ? { limitName: q.limitName } : {}),
+        windows,
+        recentTrend: [],
+      };
+    });
+
+    const freshness: SubscriptionUsage['freshness'] = anyExpiredReset
+      ? 'expired_reset'
+      : anyStale
+        ? 'stale'
+        : 'observed';
+
+    return {
+      provider: 'antigravity',
+      scope: 'provider_account',
+      freshness,
+      categories,
+    };
+  }
+
   // Claude Code: passive cachedUsageUtilization + observed quotaLimits warnings.
   const cachedSnap = state.latestQuotaByCategory['claude:cached_utilization'];
   const limitSnap = state.latestQuotaByCategory['claude:quota_limits'];
@@ -1240,7 +1297,8 @@ export function computeProviderMetrics(
   if (inferencesWithConflicts > 0) notes.push('conflicting_duplicate_inferences');
   if (hasSnapshotDiscrepancy) notes.push('snapshot_inference_discrepancy');
   if (hasAggregatedServerSide) notes.push('server_side_multi_iteration');
-  if (provider === 'claude' && total.length > 0) notes.push('context_window_unavailable');
+  if ((provider === 'claude' || provider === 'antigravity') && total.length > 0) notes.push('context_window_unavailable');
+  if (selection.roleUnverified) notes.push('subagent_role_unverified');
   if (provider === 'codex' && selection.sessionId) notes.push('no_runtime_process_evidence');
 
   const startedAtMs = toEpochMs(primarySession?.startedAt);

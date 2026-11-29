@@ -1,7 +1,7 @@
 // Dependency-free IPC contract and ViewModel types shared between Extension Host (`src/ui/`)
 // and Webview browser code (`src/webview/`). Zero Node.js or `vscode` imports.
 
-export type UiProviderId = 'codex' | 'claude';
+export type UiProviderId = 'codex' | 'claude' | 'antigravity';
 export type UiSurface = 'sidebar' | 'dashboard';
 export type DashboardViewId = 'observatory' | 'auditor';
 export type AlertSeverity = 'warning' | 'critical';
@@ -357,7 +357,7 @@ export function stepContextBudget(
   return Math.min(top, Math.max(Math.min(CONTEXT_BUDGET_STEP, top), next));
 }
 
-const VALID_PROVIDERS = new Set<string>(['codex', 'claude']);
+const VALID_PROVIDERS = new Set<string>(['codex', 'claude', 'antigravity']);
 const VALID_SURFACES = new Set<string>(['sidebar', 'dashboard']);
 const VALID_VIEWS = new Set<string>(['observatory', 'auditor']);
 
@@ -421,7 +421,7 @@ export function parseWebviewMessage(raw: unknown): WebviewToHostMessage | undefi
       if (
         Array.isArray(providers) &&
         providers.length > 0 &&
-        providers.length <= 2 &&
+        providers.length <= 3 &&
         providers.every((p) => typeof p === 'string' && VALID_PROVIDERS.has(p))
       ) {
         return { type: 'runAudit', providers: [...new Set(providers)] as UiProviderId[] };

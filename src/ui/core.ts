@@ -175,7 +175,7 @@ export class SentraUiCore {
   async triggerAudit(providers?: UiProviderId[]): Promise<HarnessAuditReport | undefined> {
     if (this.disposed) return undefined;
     const targetProviders: UiProviderId[] =
-      providers && providers.length > 0 ? [...new Set(providers)] : ['codex', 'claude'];
+      providers && providers.length > 0 ? [...new Set(providers)] : ['codex', 'claude', 'antigravity'];
     const runWsVersion = this.workspaceVersion;
     const runSeq = ++this.auditSeq;
     const startedAtMs = this.nowMs();

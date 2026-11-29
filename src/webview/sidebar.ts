@@ -433,7 +433,7 @@ export class SidebarView {
     this.quotaAside.textContent = sub.freshness === 'cached' ? 'Cached' : '';
     this.quotaAside.title = sub.lastObservedAtMs !== undefined ? `Last observed ${fmtClock(sub.lastObservedAtMs)}` : '';
 
-    const wins = sub.windows.slice(0, 2);
+    const wins = vm.selectedProvider === 'antigravity' ? sub.windows.slice(0, 6) : sub.windows.slice(0, 2);
     const message =
       sub.freshness === 'stale' || sub.freshness === 'expired_reset'
         ? 'Quota unavailable — last observation expired'

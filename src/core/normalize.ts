@@ -136,6 +136,59 @@ export function normalizeClaudeUsage(
   };
 }
 
+/**
+ * Normalizes Antigravity `PLANNER_RESPONSE` / `ModelUsage` token counts (ADR-008):
+ * - `input_tokens` is strictly uncached input (excludes `cache_read_tokens` and `cache_write_tokens`).
+ * - `cache_write_tokens` is preserved ONLY when observed (never coerced to 0 when absent; P2).
+ * - `output_tokens` already includes `reasoning_tokens` (`f9 + f10 === f3` verified locally);
+ *   `reasoning_tokens` is accepted only when `<= output_tokens` and never added again.
+ * - `contextWindow` is intentionally omitted (OQ1).
+ */
+export function normalizeAntigravityUsage(rawUsage: unknown): NormalizedTokens | undefined {
+  const u = asObj(rawUsage);
+  if (!u) return undefined;
+
+  const uncachedInput = asNum(u.input_tokens);
+  const cacheRead = asNum(u.cache_read_tokens);
+  const cacheWrite = asNum(u.cache_write_tokens);
+  const output = asNum(u.output_tokens);
+  const rawReasoning = asNum(u.reasoning_tokens);
+  const reasoning =
+    rawReasoning !== undefined && (output === undefined || rawReasoning <= output)
+      ? rawReasoning
+      : undefined;
+
+  if (
+    uncachedInput === undefined &&
+    cacheRead === undefined &&
+    cacheWrite === undefined &&
+    output === undefined &&
+    reasoning === undefined
+  ) {
+    return undefined;
+  }
+
+  const totalInput =
+    uncachedInput !== undefined
+      ? uncachedInput + (cacheRead ?? 0) + (cacheWrite ?? 0)
+      : undefined;
+  const total =
+    totalInput !== undefined && output !== undefined ? totalInput + output : undefined;
+  const provenance: MetricProvenance =
+    totalInput !== undefined && output !== undefined ? 'derived' : 'partial';
+
+  return {
+    ...(totalInput !== undefined ? { totalInputTokens: totalInput } : {}),
+    ...(uncachedInput !== undefined ? { uncachedInputTokens: uncachedInput } : {}),
+    ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+    ...(output !== undefined ? { outputTokens: output } : {}),
+    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
+    ...(total !== undefined ? { totalTokens: total } : {}),
+    provenance,
+  };
+}
+
 /** True when a usage record carries verifiable non-zero token consumption. */
 export function hasPositiveConsumption(tokens: NormalizedTokens | undefined): boolean {
   if (!tokens) return false;

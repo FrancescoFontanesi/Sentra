@@ -51,6 +51,7 @@ test('PreventiveMonitor reacts via Observatory onDidUpdate without duplicates, d
       nowMs: () => clockMs,
       codex: { codexHome },
       claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
+      antigravity: { agyDir: path.join(path.dirname(codexHome), 'no-agy'), agyCliDir: path.join(path.dirname(codexHome), 'no-agy-cli'), configDir: path.join(path.dirname(codexHome), 'no-agy-cfg'), quota: { enabled: false } },
     });
     const mon = new PreventiveMonitor(obs);
 

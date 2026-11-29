@@ -72,6 +72,15 @@
           "default": null,
           "minimum": 1000,
           "description": "Personal per-inference context token budget for Claude Code (e.g. 120000). Set to null to disable."
+        },
+        "sentra.contextBudget.antigravity": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "description": "Personal per-inference context token budget for Antigravity (e.g. 120000). Set to null to disable."
         }
       }
     }
