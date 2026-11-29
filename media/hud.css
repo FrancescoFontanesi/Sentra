@@ -933,71 +933,44 @@ body {
   transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-/* ── Reveal "construct" (opening sequence): hairlines draw, the block lands in four bands,
-   the lines decay solid → dashed → gone. Static state = revealed, so no-animation is safe. ── */
-.rv {
-  position: relative;
+/* ── Sidebar opening sequence: animates the real sections, hairlines, and chart trace
+   using the same fluid curve as the Swiss Index. Static state = revealed (no-animation safe). ── */
+.sb-intro {
+  animation: sb-enter 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: var(--sb-delay, 0ms);
 }
-.rv::before,
-.rv::after {
-  content: '';
-  position: absolute;
-  pointer-events: none;
+.sb-intro-rule .hud-rule {
+  transform-origin: left center;
+  animation: sb-rule-draw 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: var(--sb-delay, 0ms);
 }
-.rv::before {
-  inset: 0;
-  z-index: 2;
-  background: var(--ground);
-  clip-path: inset(100% 0 0 0);
-  animation: rv-veil calc(4 * var(--tempo-step, 60ms)) steps(4, end) both;
-  animation-delay: calc(var(--rv-delay, 0ms) + 6 * var(--tempo-step, 60ms));
-}
-.rv::after {
-  inset: 0 calc(-1 * var(--space-2));
-  z-index: 3;
-  border: var(--stroke-hairline) solid var(--ink);
-  visibility: hidden;
-  animation: rv-lines calc(12 * var(--tempo-step, 60ms)) both;
-  animation-delay: var(--rv-delay, 0ms);
-}
-@keyframes rv-veil {
+@keyframes sb-enter {
   from {
-    clip-path: inset(0 0 0 0);
+    opacity: 0;
+    transform: translateY(6px);
   }
   to {
-    clip-path: inset(100% 0 0 0);
+    opacity: 1;
+    transform: translateY(0);
   }
 }
-@keyframes rv-lines {
-  0% {
-    visibility: visible;
-    clip-path: inset(0 100% 100% 0);
-    animation-timing-function: steps(6, end);
+@keyframes sb-rule-draw {
+  from {
+    opacity: 0;
+    transform: scaleX(0);
   }
-  40% {
-    visibility: visible;
-    clip-path: inset(0 0 0 0);
-    border-style: solid;
-    animation-timing-function: steps(1, end);
-  }
-  70%,
-  99% {
-    visibility: visible;
-    clip-path: inset(0 0 0 0);
-    border-style: dashed;
-  }
-  100% {
-    visibility: hidden;
-    clip-path: inset(0 0 0 0);
+  to {
+    opacity: 1;
+    transform: scaleX(1);
   }
 }
-/* The context trace draws itself once */
+/* The context trace draws itself smoothly once */
 .sb-chart.is-intro .sb-chart__line {
   stroke-dasharray: 1;
-  animation: rv-trace calc(12 * var(--tempo-step, 60ms)) steps(12, end) both;
-  animation-delay: calc(var(--rv-delay, 0ms) + 10 * var(--tempo-step, 60ms));
+  animation: sb-trace 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: 90ms;
 }
-@keyframes rv-trace {
+@keyframes sb-trace {
   from {
     stroke-dashoffset: 1;
   }
@@ -1019,7 +992,7 @@ body {
   width: 100%;
   height: 3px;
   background: var(--line-strong);
-  transition: height var(--dur-short) var(--ease-step), background-color var(--dur-short) var(--ease-step);
+  transition: height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .nticks i.on {
   height: 10px;

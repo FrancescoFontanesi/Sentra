@@ -153,9 +153,10 @@ export function animateCounter(
   const entry = { current: from, target: nextValue, stop: () => {} };
   counterState.set(element, entry);
 
-  // Cyber Nihilism Counter: 16 linear steps at tempo-tick, never eased.
-  entry.stop = runSteps(16, TEMPO.tick, (p) => {
-    entry.current = p >= 1 ? nextValue : from + (nextValue - from) * p;
+  // Short, fluid ease-out counter on live updates (never resets to 0, lands on exact observed value).
+  entry.stop = runSteps(1, 240, (p) => {
+    const eased = p >= 1 ? 1 : 1 - (1 - p) ** 3;
+    entry.current = p >= 1 ? nextValue : from + (nextValue - from) * eased;
     element.textContent = format(entry.current);
   });
 }

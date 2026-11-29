@@ -1,7 +1,7 @@
 // Persistent Cyber Nihilism HUD widgets & safe DOM helpers (strictly `textContent`/`createElement`, zero `innerHTML`).
 
 import type { ProviderAlertSummary, UiProviderId } from '../ui/protocol.js';
-import { decodeElement, reducedMotion } from './motion.js';
+import { reducedMotion } from './motion.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const PROVIDERS: readonly { id: UiProviderId; name: string; label: string }[] = [

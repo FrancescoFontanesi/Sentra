@@ -4,7 +4,7 @@
 import { stepContextBudget, type AlertItemVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
 import { RecentContextChart } from './charts.js';
 import { createButton, createRule, el, fmtClock, fmtTokens, NihilTickMeterWidget, ProviderSelectorWidget } from './components.js';
-import { animateCounter, decodeElement, reducedMotion, triggerPulseClass } from './motion.js';
+import { animateCounter, reducedMotion, triggerPulseClass } from './motion.js';
 
 // Plain-language consequence for each preventive rule; thresholds and evidence stay in the dashboard.
 const ALERT_DETAIL: Record<string, (a: AlertItemVM) => string> = {
@@ -104,7 +104,7 @@ export class SidebarView {
     shell.setAttribute('aria-label', 'Sentra session monitor');
 
     // Header: wordmark + dashboard, then the provider selector (session details live in the dashboard).
-    const top = el('header', 'top-bar');
+    const top = el('header', 'top-bar anim-shutter');
     const wm = el('div', 'wordmark');
     wm.append(el('span', 'wordmark__name', 'SENTRA'));
     top.append(
@@ -220,9 +220,6 @@ export class SidebarView {
       this.attnFoot
     );
     root.replaceChildren(shell);
-    // Figures count up from 0 on the first data (Counter: 16 steps).
-    animateCounter(this.ctxValueEl, 0, (v) => fmtTokens(v));
-    animateCounter(this.rateValueEl, 0, (v) => fmtTokens(v));
 
     window.addEventListener('resize', () => this.scheduleFit());
     void document.fonts?.ready.then(() => this.scheduleFit());
@@ -285,30 +282,41 @@ export class SidebarView {
   }
 
   /**
-   * Opening sequence, once per load (Cyber Nihilism Reveal): the provider name slides in, then each
-   * section lands as a construct reveal, 120 ms apart (≤ 6 reveals); section names decode, figures
-   * count up from 0 in 16 steps and the context trace draws itself. Nothing fades.
+   * Opening sequence, once per load: animates the real sidebar structure (the provider name,
+   * the four + hairline dividers, the four real sections with the context chart grouped under
+   * 01 / CONTEXT, and the SVG trace itself) with a short, fluid stagger. No synthetic boxes.
    */
   private intro(): void {
     if (reducedMotion() || document.hidden) return;
     this.dial.intro();
-    const blocks = [...this.shell.querySelectorAll<HTMLElement>(':scope > .sb-sec, :scope > .sb-chartbox')].slice(0, 6);
-    blocks.forEach((b, i) => {
-      const delay = 120 + i * 120;
-      b.style.setProperty('--rv-delay', `${delay}ms`);
-      b.classList.add('rv');
-      const name = b.querySelector<HTMLElement>('.sb-tag__name');
-      if (name) {
-        const text = name.textContent ?? '';
-        decodeElement(name, '', false);
-        window.setTimeout(() => decodeElement(name, text), delay + 360);
-      }
+    const divs = [...this.shell.querySelectorAll<HTMLElement>(':scope > .sb-div')];
+    const secs = [...this.shell.querySelectorAll<HTMLElement>(':scope > .sb-sec')];
+    const chartBox = this.shell.querySelector<HTMLElement>(':scope > .sb-chartbox');
+    const animated: HTMLElement[] = [];
+
+    const add = (node: HTMLElement | null | undefined, cls: string, delayMs: number) => {
+      if (!node) return;
+      node.style.setProperty('--sb-delay', `${delayMs}ms`);
+      node.classList.add(cls);
+      animated.push(node);
+    };
+
+    secs.forEach((sec, i) => {
+      const delay = 45 + i * 55;
+      add(divs[i], 'sb-intro-rule', Math.max(0, delay - 20));
+      add(sec, 'sb-intro', delay);
+      if (i === 0) add(chartBox, 'sb-intro', delay + 25);
+      if (i === secs.length - 1) add(this.attnFoot, 'sb-intro', delay + 25);
     });
+
     this.chart.element.classList.add('is-intro');
     window.setTimeout(() => {
-      for (const b of blocks) b.classList.remove('rv');
+      for (const node of animated) {
+        node.classList.remove('sb-intro', 'sb-intro-rule');
+        node.style.removeProperty('--sb-delay');
+      }
       this.chart.element.classList.remove('is-intro');
-    }, 2_000);
+    }, 750);
   }
 
   private updateHeader(vm: SidebarViewModel): void {
