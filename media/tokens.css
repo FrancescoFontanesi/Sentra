@@ -1,0 +1,95 @@
+/* Sentra — Cyber Nihilism Signal (Dark HUD) Tokens & Self-Hosted Fonts (SIL OFL 1.1) */
+@font-face {
+  font-family: 'Rajdhani';
+  src: url('./fonts/Rajdhani-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Rajdhani';
+  src: url('./fonts/Rajdhani-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Rajdhani';
+  src: url('./fonts/Rajdhani-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Rajdhani';
+  src: url('./fonts/Rajdhani-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/JetBrainsMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  /* Cyber Nihilism masses & secondary grays — values from the design system tokens.json */
+  --ground: #000000;
+  --ink: #ffffff;
+  --ink-muted: #a3a3a3;
+  --on-slab-muted: #595959;
+  --line-strong: #7a7a7a;
+  --line: #333333;
+  --grid: #141414;
+  --ink-disabled: #5e5e5e;
+
+  /* Sentra's one deviation from §0: red for over-limit and Critical only (ADR-007 §16), never with alpha */
+  --critical: #ff5555;
+  --attention: #ff5555;
+
+  /* Typography */
+  --font-display: 'Rajdhani', 'Arial Narrow', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 16px;
+  --space-4: 24px;
+  --space-5: 40px;
+  --space-6: 64px;
+  --space-7: 104px;
+
+  /* Geometry & stroke */
+  --radius-none: 0px;
+  --stroke-hairline: 1px;
+  --stroke-rule: 2px;
+  --stroke-focus: 2px;
+
+  /* Functional motion (stepped / mechanical) */
+  --dur-micro: 80ms;
+  --dur-short: 160ms;
+  --dur-medium: 240ms;
+  /* Stepped, never eased (Cyber Nihilism §6) */
+  --ease-step: steps(4, end);
+  /* Cyber Nihilism tempo tokens */
+  --tempo-step: 60ms;
+}

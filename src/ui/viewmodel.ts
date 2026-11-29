@@ -1,0 +1,969 @@
+// Pure, deterministic UI viewmodel projections and chart decimation (zero `vscode` imports).
+
+import type { HarnessAuditReport, ProviderAuditSection } from '../auditor/types.js';
+import type { MonitoringSnapshot, PreventiveAlert, ProviderMonitoringSnapshot } from '../monitoring/rules.js';
+import {
+  computeContextBudgetMetrics,
+  type CompactionMarker,
+  type ContextPoint,
+  type ObservatorySnapshot,
+  type ProviderObservatorySnapshot,
+} from '../observatory/metrics.js';
+import type {
+  AlertItemVM,
+  AlertSeverity,
+  AuditProviderSummaryVM,
+  AuditSummaryVM,
+  AuditUiState,
+  BurnRateVM,
+  ChartPointVM,
+  ContextMetricVM,
+  CoverageVM,
+  DashboardViewId,
+  DashboardViewModel,
+  DownsampledSeriesVM,
+  IdentityVM,
+  ProviderAlertSummary,
+  QuotaWindowVM,
+  SidebarViewModel,
+  SubscriptionVM,
+  TurnPhase,
+  UiProviderId,
+} from './protocol.js';
+
+export const DEFAULT_CHART_TARGET_POINTS = 400;
+export const SIDEBAR_RECENT_INFERENCES = 100;
+
+const PROVIDER_META: Record<UiProviderId, { label: string; short: string }> = {
+  codex: { label: 'Codex', short: 'CDX' },
+  claude: { label: 'Claude Code', short: 'CLD' },
+};
+
+const RULE_LABELS: Record<string, string> = {
+  context_pressure: 'Context window nearly full',
+  context_growth: 'Context growing quickly',
+  repeated_context_processing: 'Large context processed repeatedly',
+  agentic_intensity: 'High inference count',
+  consumption_acceleration: 'Processing rate accelerating',
+  quota_pressure: 'Quota running low',
+};
+
+const TURN_PHASE_LABELS: Record<TurnPhase, string> = {
+  current: 'current turn',
+  completed: 'last completed turn',
+  aborted: 'last aborted turn',
+  latest_observed: 'latest observed turn',
+};
+
+const STATUS_DISPLAY: Record<IdentityVM['status'], { code: string; glyph: string; label: string }> = {
+  initializing: { code: 'INIT', glyph: '□', label: 'Initializing' },
+  active: { code: 'ACT', glyph: '■', label: 'Active' },
+  runtime_idle: { code: 'RT-IDL', glyph: '○', label: 'Runtime Idle' },
+  recent: { code: 'REC', glyph: '□', label: 'Recent Transcript' },
+  idle: { code: 'IDLE', glyph: '○', label: 'Idle' },
+  no_session: { code: 'NO-SES', glyph: '○', label: 'No Session' },
+  unavailable: { code: 'UNAVAIL', glyph: '—', label: 'Provider Unavailable' },
+  error: { code: 'ERR', glyph: '×', label: 'Acquisition Error' },
+};
+
+const FRESHNESS_LABELS: Record<SubscriptionVM['freshness'], string> = {
+  observed: 'OBSERVED',
+  cached: 'CACHED',
+  stale: 'STALE',
+  expired_reset: 'QUOTA UNAVAILABLE',
+  unavailable: 'UNAVAILABLE',
+};
+
+// WeakMap caches keyed by `context.series` object reference so idle ticks (which reuse `prev.context`)
+// avoid redundant O(N) decimation passes and tail-slice allocations.
+const downsampleCache = new WeakMap<readonly ContextPoint[], Map<string, DownsampledSeriesVM>>();
+const sidebarTailCache = new WeakMap<readonly ContextPoint[], DownsampledSeriesVM>();
+
+function fmtNum(n: number, unit?: string): string {
+  if (unit === 'percent') return `${n.toFixed(1)}%`;
+  if (unit === 'ratio') return `${n.toFixed(2)}x`;
+  if (unit === 'inferences') return `${Math.round(n).toLocaleString('en-US')} inferences`;
+  if (unit === 'tokens') return `${Math.round(n).toLocaleString('en-US')} tok`;
+  return n.toLocaleString('en-US');
+}
+
+function highestAlertSeverity(alerts: readonly PreventiveAlert[], ruleIds: readonly string[]): AlertSeverity | undefined {
+  let found: AlertSeverity | undefined;
+  for (const a of alerts) {
+    if (a.state !== 'active' || !ruleIds.includes(a.ruleId)) continue;
+    if (a.severity === 'critical') return 'critical';
+    if (a.severity === 'warning') found = 'warning';
+  }
+  return found;
+}
+
+function summarizeProviderAlerts(provider: UiProviderId, mon: ProviderMonitoringSnapshot): ProviderAlertSummary {
+  let activeCritical = 0;
+  let activeWarning = 0;
+  let notEvaluable = 0;
+  for (const a of mon.alerts) {
+    if (a.state === 'active') {
+      if (a.severity === 'critical') activeCritical += 1;
+      else if (a.severity === 'warning') activeWarning += 1;
+    } else if (a.state === 'not_evaluable') {
+      notEvaluable += 1;
+    }
+  }
+  return { provider, activeCritical, activeWarning, notEvaluable };
+}
+
+function projectAlert(alert: PreventiveAlert): AlertItemVM {
+  const rawPhase = alert.evidence.turnPhase;
+  const turnPhase: TurnPhase | undefined =
+    alert.ruleId === 'agentic_intensity' &&
+    (rawPhase === 'current' || rawPhase === 'completed' || rawPhase === 'aborted' || rawPhase === 'latest_observed')
+      ? rawPhase
+      : undefined;
+
+  const baseLabel = RULE_LABELS[alert.ruleId] ?? alert.ruleId;
+  const label =
+    alert.ruleId === 'quota_pressure' && alert.quotaWindowId
+      ? `${baseLabel} (${alert.quotaWindowId})`
+      : baseLabel;
+
+  return {
+    id: alert.id,
+    ruleId: alert.ruleId,
+    label,
+    scope: alert.scope,
+    state: alert.state,
+    ...(alert.severity !== undefined ? { severity: alert.severity } : {}),
+    observedDisplay: alert.observedValue !== undefined ? fmtNum(alert.observedValue, alert.unit) : '—',
+    thresholdDisplay: alert.threshold !== undefined ? fmtNum(alert.threshold, alert.unit) : '—',
+    ...(turnPhase !== undefined ? { turnPhase, turnPhaseLabel: TURN_PHASE_LABELS[turnPhase] } : {}),
+    summary: alert.summary,
+    coverageStatus: alert.coverage.status,
+    ...(alert.coverage.reason !== undefined ? { coverageReason: alert.coverage.reason } : {}),
+    ...(alert.activatedAtMs !== undefined ? { activatedAtMs: alert.activatedAtMs } : {}),
+    ...(alert.resolvedAtMs !== undefined ? { resolvedAtMs: alert.resolvedAtMs } : {}),
+    updatedAtMs: alert.updatedAtMs,
+    evidence: Object.entries(alert.evidence).map(([key, val]) => ({
+      key,
+      value: typeof val === 'number' ? val.toLocaleString('en-US') : String(val),
+    })),
+  };
+}
+
+function sortAlerts(alerts: readonly AlertItemVM[]): AlertItemVM[] {
+  const rank = (a: AlertItemVM): number => {
+    if (a.state === 'active' && a.severity === 'critical') return 0;
+    if (a.state === 'active' && a.severity === 'warning') return 1;
+    if (a.state === 'resolved') return 2;
+    return 3;
+  };
+  return [...alerts].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+}
+
+function normalizeWsPath(p: string | undefined): string | undefined {
+  if (!p) return undefined;
+  return p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase();
+}
+
+function projectIdentity(snap: ProviderObservatorySnapshot, activeWorkspace?: string): IdentityVM {
+  const id = snap.identity;
+  const meta = PROVIDER_META[id.provider];
+  const st = STATUS_DISPLAY[id.status];
+  const normActive = normalizeWsPath(activeWorkspace);
+  const normSess = normalizeWsPath(id.workspace);
+  const workspaceMatch: IdentityVM['workspaceMatch'] = !normActive
+    ? 'no_workspace'
+    : !normSess
+      ? 'unknown'
+      : normActive === normSess || normSess.startsWith(`${normActive}/`) || normActive.startsWith(`${normSess}/`)
+        ? 'matched'
+        : 'mismatched';
+  const isHistoricalSession =
+    id.status === 'idle' ||
+    id.selectionReason === 'most_recent' ||
+    id.selectionReason === 'mtime_fallback';
+
+  return {
+    provider: id.provider,
+    providerLabel: meta.label,
+    providerShort: meta.short,
+    status: id.status,
+    statusCode: st.code,
+    statusGlyph: st.glyph,
+    statusLabel: st.label,
+    activityEvidence: id.activityEvidence,
+    runtimePresent: id.runtimePresent,
+    ...(id.runtimePid !== undefined ? { runtimePid: id.runtimePid } : {}),
+    ...(id.runtimeStatus !== undefined ? { runtimeStatus: id.runtimeStatus } : {}),
+    ...(id.sessionId !== undefined ? { sessionId: id.sessionId } : {}),
+    ...(id.nativeSessionId !== undefined ? { nativeSessionId: id.nativeSessionId } : {}),
+    ...(id.workspace !== undefined ? { workspace: id.workspace } : {}),
+    ...(id.currentModel !== undefined ? { currentModel: id.currentModel } : {}),
+    modelsObserved: [...id.modelsObserved],
+    ...(id.startedAtMs !== undefined ? { startedAtMs: id.startedAtMs } : {}),
+    ...(id.lastActivityAtMs !== undefined ? { lastActivityAtMs: id.lastActivityAtMs } : {}),
+    selectionReason: id.selectionReason,
+    workspaceMatch,
+    isHistoricalSession,
+    ambiguous: id.ambiguous,
+    candidateCount: id.candidateCount,
+    ...(id.lastError !== undefined ? { lastError: id.lastError } : {}),
+  };
+}
+
+function projectCoverage(snap: ProviderObservatorySnapshot): CoverageVM {
+  const c = snap.coverage;
+  const levelLabel =
+    c.level === 'complete'
+      ? 'COMPLETE'
+      : c.level === 'partial'
+        ? 'PARTIAL'
+        : c.level === 'snapshot_only'
+          ? 'SNAPSHOT ONLY'
+          : 'UNAVAILABLE';
+  return {
+    level: c.level,
+    levelLabel,
+    sourceKind: c.sourceKind,
+    inferencesTotal: c.inferencesTotal,
+    inferencesWithPartialTokens: c.inferencesWithPartialTokens,
+    inferencesWithConflicts: c.inferencesWithConflicts,
+    inferencesWithApiError: c.inferencesWithApiError,
+    inferencesMissingTimestamp: c.inferencesMissingTimestamp,
+    hasSnapshotDiscrepancy: c.hasSnapshotDiscrepancy,
+    notes: [...c.notes],
+  };
+}
+
+function projectContext(
+  snap: ProviderObservatorySnapshot,
+  alerts: readonly PreventiveAlert[],
+  budgetTokens?: number | null
+): ContextMetricVM {
+  const ctx = snap.context;
+  const alertSeverity = highestAlertSeverity(alerts, ['context_pressure', 'context_growth']);
+  const windowUnavailableReason =
+    ctx.contextWindowTokens === undefined
+      ? snap.provider === 'claude'
+        ? 'WINDOW N/A · NOT REPORTED BY CLAUDE CODE'
+        : 'WINDOW N/A · NOT OBSERVED'
+      : undefined;
+
+  const budget = computeContextBudgetMetrics(ctx, budgetTokens);
+
+  return {
+    currentTokens: ctx.currentContextTokens ?? null,
+    windowTokens: ctx.contextWindowTokens ?? null,
+    occupancyPercent: ctx.contextOccupancyPercent !== undefined ? Number(ctx.contextOccupancyPercent.toFixed(1)) : null,
+    budgetTokens: budget.budgetTokens,
+    budgetPercent: budget.budgetOccupancyPercent,
+    overBudget: budget.overBudget,
+    budget,
+    isFromLatestInference: ctx.isCurrentContextFromLatestInference,
+    ...(ctx.currentContextTimestampMs !== undefined ? { timestampMs: ctx.currentContextTimestampMs } : {}),
+    ...(windowUnavailableReason !== undefined ? { windowUnavailableReason } : {}),
+    ...(alertSeverity !== undefined ? { alertSeverity } : {}),
+  };
+}
+
+function projectBurnRate(snap: ProviderObservatorySnapshot, alerts: readonly PreventiveAlert[]): BurnRateVM {
+  const br = snap.burnRate;
+  const prev = br.previousWindow;
+  const ratio =
+    br.inputTokensPerMin !== undefined &&
+    prev?.inputTokensPerMin !== undefined &&
+    prev.inputTokensPerMin > 0
+      ? Number((br.inputTokensPerMin / prev.inputTokensPerMin).toFixed(2))
+      : null;
+  const alertSeverity = highestAlertSeverity(alerts, ['repeated_context_processing', 'consumption_acceleration']);
+
+  return {
+    windowMinutes: br.windowMinutes,
+    scopeLabel: 'SESSION TOTAL',
+    coverage: br.windowCoverage,
+    inputPerMin: br.inputTokensPerMin ?? null,
+    outputPerMin: br.outputTokensPerMin ?? null,
+    cacheReadPerMin: br.cacheReadTokensPerMin ?? null,
+    cacheWritePerMin: br.cacheWriteTokensPerMin ?? null,
+    inferencesPerMin: br.inferencesPerMin ?? null,
+    inferencesInWindow: br.inferencesInWindow,
+    missingTimestampCount: br.missingTimestampCount,
+    previous: {
+      coverage: prev?.windowCoverage ?? 'unavailable',
+      inputPerMin: prev?.inputTokensPerMin ?? null,
+      outputPerMin: prev?.outputTokensPerMin ?? null,
+      inferencesPerMin: prev?.inferencesPerMin ?? null,
+      inferencesInWindow: prev?.inferencesInWindow ?? 0,
+    },
+    ratio,
+    ...(alertSeverity !== undefined ? { alertSeverity } : {}),
+  };
+}
+
+function quotaAlertSeverityFor(alerts: readonly PreventiveAlert[], category: string, windowId: string): AlertSeverity | undefined {
+  for (const a of alerts) {
+    if (
+      a.ruleId === 'quota_pressure' &&
+      a.state === 'active' &&
+      a.quotaCategory === category &&
+      a.quotaWindowId === windowId
+    ) {
+      return a.severity;
+    }
+  }
+  return undefined;
+}
+
+function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly PreventiveAlert[]): SubscriptionVM {
+  const sub = snap.subscription;
+  const windows: QuotaWindowVM[] = [];
+  let lastObservedAtMs: number | undefined;
+  let ageMs: number | undefined;
+  let isCached = false;
+  let spendNote: string | undefined;
+  let rateLimitNote: string | undefined;
+
+  if (snap.provider === 'codex') {
+    for (const cat of sub.categories ?? []) {
+      for (const w of cat.windows) {
+        if (w.lastObservedAtMs !== undefined && (lastObservedAtMs === undefined || w.lastObservedAtMs > lastObservedAtMs)) {
+          lastObservedAtMs = w.lastObservedAtMs;
+          ageMs = w.ageMs;
+        }
+        const label =
+          w.windowMinutes === 300
+            ? '5 hours'
+            : w.windowMinutes === 10080
+              ? '7 days'
+              : w.windowId.toUpperCase();
+        const alertSeverity = quotaAlertSeverityFor(alerts, cat.categoryKey, w.windowId);
+        windows.push({
+          id: `${cat.categoryKey}:${w.windowId}`,
+          label: cat.limitName && (sub.categories?.length ?? 0) > 1 ? `${cat.limitName} · ${label}` : label,
+          category: cat.categoryKey,
+          usedPercent: w.usedPercent ?? null,
+          remainingPercent: w.remainingPercent ?? null,
+          ...(w.resetsAtMs !== undefined ? { resetsAtMs: w.resetsAtMs } : {}),
+          resetPassed: w.resetPassedWithoutNewObservation,
+          isStale: w.ageMs !== undefined && w.ageMs > 15 * 60 * 1000,
+          isCached: false,
+          ...(w.ageMs !== undefined ? { ageMs: w.ageMs } : {}),
+          ...(alertSeverity !== undefined ? { alertSeverity } : {}),
+        });
+      }
+    }
+  } else {
+    const cached = sub.cached;
+    if (cached) {
+      isCached = true;
+      lastObservedAtMs = cached.fetchedAtMs;
+      ageMs = cached.ageMs;
+      for (const w of cached.windows) {
+        const label = w.windowId
+          .replace('five_hour', '5H')
+          .replace('seven_day_sonnet', '7D SONNET')
+          .replace('seven_day_opus', '7D OPUS')
+          .replace('seven_day', '7D')
+          .toUpperCase();
+        const alertSeverity = quotaAlertSeverityFor(alerts, 'claude:cached_utilization', w.windowId);
+        windows.push({
+          id: w.windowId,
+          label,
+          category: 'claude:cached_utilization',
+          usedPercent: w.usedPercent ?? null,
+          remainingPercent: w.remainingPercent ?? null,
+          ...(w.resetsAtMs !== undefined ? { resetsAtMs: w.resetsAtMs } : {}),
+          resetPassed: w.resetPassedWithoutNewObservation,
+          isStale: cached.isStale,
+          isCached: true,
+          ...(cached.ageMs !== undefined ? { ageMs: cached.ageMs } : {}),
+          ...(w.severity !== undefined ? { severity: w.severity } : {}),
+          ...(alertSeverity !== undefined ? { alertSeverity } : {}),
+        });
+      }
+      if (cached.spend?.percent !== undefined) {
+        spendNote = `SPEND ${cached.spend.percent.toFixed(1)}%${cached.spend.severity ? ` (${cached.spend.severity})` : ''}`;
+      }
+      if (cached.extraUsage?.isEnabled) {
+        const extra = `EXTRA USAGE ENABLED${cached.extraUsage.spendLimitReached ? ' · LIMIT REACHED' : ''}`;
+        spendNote = spendNote ? `${spendNote} · ${extra}` : extra;
+      }
+    }
+    if (sub.rateLimitStatus) {
+      const rls = sub.rateLimitStatus;
+      rateLimitNote = [
+        rls.status ? `RATE LIMIT: ${rls.status}` : undefined,
+        rls.rateLimitType,
+        rls.isUsingOverage ? 'OVERAGE ACTIVE' : undefined,
+        rls.resetPassedWithoutNewObservation ? 'RESET PASSED' : undefined,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
+  }
+
+  return {
+    freshness: sub.freshness,
+    freshnessLabel: FRESHNESS_LABELS[sub.freshness],
+    ...(lastObservedAtMs !== undefined ? { lastObservedAtMs } : {}),
+    ...(ageMs !== undefined ? { ageMs } : {}),
+    isCached,
+    windows,
+    ...(spendNote ? { spendNote } : {}),
+    ...(rateLimitNote ? { rateLimitNote } : {}),
+  };
+}
+
+/**
+ * Deterministic min/max + event-preserving decimation for chart rendering only (never alters canonical metrics).
+ * Preserves: temporal extremes, local min/max peaks per bucket, compaction boundaries, model changes, and discontinuities.
+ * If mandatory events exceed `targetPoints`, all mandatory events are preserved and `exceededTargetForEvents` is set true.
+ */
+export function downsampleContextSeries(
+  series: readonly ContextPoint[],
+  compactions: readonly CompactionMarker[],
+  targetPoints: number = DEFAULT_CHART_TARGET_POINTS
+): DownsampledSeriesVM {
+  const cacheKey = `${targetPoints}:${compactions.length}:${compactions[compactions.length - 1]?.eventId ?? ''}`;
+  let byKey = downsampleCache.get(series);
+  const cached = byKey?.get(cacheKey);
+  if (cached) return cached;
+
+  const n = series.length;
+  const mappedCompactions = compactions.map((c) => ({
+    afterInferenceIndex: c.afterInferenceIndex,
+    ...(c.timestampMs !== undefined ? { timestampMs: c.timestampMs } : {}),
+    ...(c.preTokens !== undefined ? { preTokens: c.preTokens } : {}),
+    ...(c.postTokens !== undefined ? { postTokens: c.postTokens } : {}),
+    ...(c.trigger !== undefined ? { trigger: c.trigger } : {}),
+  }));
+
+  const isDiscontinuityAt = (i: number): boolean => {
+    const p = series[i]!;
+    return p.totalInputTokens === undefined || p.isAggregatedServerSide === true;
+  };
+  const isModelChangeAt = (i: number): boolean => {
+    if (i <= 0) return false;
+    const cur = series[i]!.model;
+    const prev = series[i - 1]!.model;
+    return cur !== undefined && prev !== undefined && cur !== prev;
+  };
+
+  const toChartPoint = (i: number): ChartPointVM => {
+    const p = series[i]!;
+    const discont = isDiscontinuityAt(i);
+    return {
+      index: i,
+      ...(p.timestampMs !== undefined ? { timestampMs: p.timestampMs } : {}),
+      totalInputTokens: discont ? null : (p.totalInputTokens ?? null),
+      cacheReadTokens: discont ? null : (p.cacheReadTokens ?? null),
+      cumulativeTotalTokens: p.cumulativeTotalTokens ?? null,
+      ...(p.model !== undefined ? { model: p.model } : {}),
+      isDiscontinuity: discont,
+      isAggregatedServerSide: p.isAggregatedServerSide === true,
+      isModelChange: isModelChangeAt(i),
+    };
+  };
+
+  let indices: number[];
+  let wasDownsampled = false;
+  let exceededTargetForEvents = false;
+
+  if (n <= targetPoints || targetPoints < 4) {
+    indices = Array.from({ length: n }, (_, i) => i);
+  } else {
+    wasDownsampled = true;
+    const selected = new Set<number>();
+    // 1. Temporal extremes.
+    selected.add(0);
+    selected.add(n - 1);
+
+    // 2. Compaction boundaries.
+    for (const c of compactions) {
+      if (c.afterInferenceIndex >= 0 && c.afterInferenceIndex < n) selected.add(c.afterInferenceIndex);
+      if (c.afterInferenceIndex + 1 >= 0 && c.afterInferenceIndex + 1 < n) selected.add(c.afterInferenceIndex + 1);
+    }
+
+    // 3. Model changes and discontinuities (preserve exact break edges).
+    for (let i = 0; i < n; i += 1) {
+      if (isModelChangeAt(i)) {
+        selected.add(i - 1);
+        selected.add(i);
+      }
+      if (isDiscontinuityAt(i)) {
+        selected.add(i);
+        if (i > 0) selected.add(i - 1);
+        if (i + 1 < n) selected.add(i + 1);
+      }
+    }
+
+    if (selected.size > targetPoints) {
+      exceededTargetForEvents = true;
+    }
+
+    // 4. Bucketed min/max extrema across the full span (even if events exceeded target, still keep peaks if budget remains).
+    const remainingBudget = Math.max(20, targetPoints - Math.min(selected.size, Math.floor(targetPoints * 0.5)));
+    const buckets = Math.max(1, Math.floor(remainingBudget / 2));
+    for (let b = 0; b < buckets; b += 1) {
+      const start = Math.floor((b * n) / buckets);
+      const end = Math.min(n, Math.floor(((b + 1) * n) / buckets));
+      let minIdx = -1;
+      let maxIdx = -1;
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      let firstCumIdx = -1;
+      for (let i = start; i < end; i += 1) {
+        const p = series[i]!;
+        if (firstCumIdx === -1 && p.cumulativeTotalTokens !== undefined) firstCumIdx = i;
+        if (isDiscontinuityAt(i)) continue;
+        const v = p.totalInputTokens!;
+        if (v < minVal) {
+          minVal = v;
+          minIdx = i;
+        }
+        if (v > maxVal) {
+          maxVal = v;
+          maxIdx = i;
+        }
+      }
+      if (minIdx !== -1) selected.add(minIdx);
+      if (maxIdx !== -1) selected.add(maxIdx);
+      if (minIdx === -1 && maxIdx === -1 && firstCumIdx !== -1) selected.add(firstCumIdx);
+    }
+
+    indices = [...selected].sort((a, b) => a - b);
+    if (indices.length > targetPoints && !exceededTargetForEvents) {
+      // Only set flag if mandatory events pushed count above target.
+      exceededTargetForEvents = true;
+    }
+  }
+
+  const points = indices.map(toChartPoint);
+  let hasValidContextPoints = false;
+  let hasValidCumulativePoints = false;
+  let hasCacheReadPoints = false;
+  for (const pt of points) {
+    if (pt.totalInputTokens !== null) hasValidContextPoints = true;
+    if (pt.cumulativeTotalTokens !== null) hasValidCumulativePoints = true;
+    if (pt.cacheReadTokens !== null) hasCacheReadPoints = true;
+  }
+
+  const result: DownsampledSeriesVM = {
+    rawPointCount: n,
+    renderedPointCount: points.length,
+    wasDownsampled,
+    exceededTargetForEvents,
+    points,
+    compactions: mappedCompactions,
+    hasValidContextPoints,
+    hasValidCumulativePoints,
+    hasCacheReadPoints,
+  };
+
+  if (!byKey) {
+    byKey = new Map();
+    downsampleCache.set(series, byKey);
+  }
+  byKey.set(cacheKey, result);
+  return result;
+}
+
+export function buildSidebarViewModel(
+  obs: ObservatorySnapshot,
+  mon: MonitoringSnapshot,
+  selectedProvider: UiProviderId,
+  contextBudgetTokens?: number | null
+): SidebarViewModel {
+  const otherProvider: UiProviderId = selectedProvider === 'codex' ? 'claude' : 'codex';
+  const snap = obs.providers[selectedProvider];
+  const provMon = mon.providers[selectedProvider];
+  const projectedAlerts = sortAlerts(provMon.alerts.map(projectAlert));
+  const activeAlerts = projectedAlerts.filter((a) => a.state === 'active');
+  const notEvaluableCount = projectedAlerts.filter((a) => a.state === 'not_evaluable').length;
+  const agenticAlert = projectedAlerts.find((a) => a.ruleId === 'agentic_intensity' && a.state === 'active');
+
+  return {
+    updatedAtMs: Math.max(snap.updatedAtMs, provMon.updatedAtMs),
+    selectedProvider,
+    otherProviderAlerts: summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]),
+    identity: projectIdentity(snap, obs.workspace),
+    coverage: projectCoverage(snap),
+    activeAlerts,
+    notEvaluableCount,
+    context: projectContext(snap, provMon.alerts, contextBudgetTokens),
+    burnRate: projectBurnRate(snap, provMon.alerts),
+    subscription: projectSubscription(snap, provMon.alerts),
+    // Sidebar shows recent behaviour only; compactions and model changes live in the dashboard.
+    series: (() => {
+      let cached = sidebarTailCache.get(snap.context.series);
+      if (!cached) {
+        cached = downsampleContextSeries(snap.context.series.slice(-SIDEBAR_RECENT_INFERENCES), []);
+        sidebarTailCache.set(snap.context.series, cached);
+      }
+      return cached;
+    })(),
+    lastTurn: {
+      inferencesInLatestTurn: snap.agentic.inferencesInLatestTurn ?? null,
+      userTurnCount: snap.agentic.userTurnCount ?? null,
+      ...(snap.agentic.latestTurnStatus !== undefined ? { latestTurnStatus: snap.agentic.latestTurnStatus } : {}),
+      ...(agenticAlert?.severity !== undefined ? { agenticAlertSeverity: agenticAlert.severity } : {}),
+      ...(agenticAlert?.turnPhaseLabel !== undefined ? { agenticTurnPhaseLabel: agenticAlert.turnPhaseLabel } : {}),
+    },
+  };
+}
+
+export function buildDashboardViewModel(
+  obs: ObservatorySnapshot,
+  mon: MonitoringSnapshot,
+  selectedProvider: UiProviderId,
+  activeView: DashboardViewId,
+  auditState: AuditUiState,
+  contextBudgetTokens?: number | null
+): DashboardViewModel {
+  const otherProvider: UiProviderId = selectedProvider === 'codex' ? 'claude' : 'codex';
+  const snap = obs.providers[selectedProvider];
+  const provMon = mon.providers[selectedProvider];
+  const alerts = sortAlerts(provMon.alerts.map(projectAlert));
+
+  return {
+    updatedAtMs: Math.max(snap.updatedAtMs, provMon.updatedAtMs),
+    activeView,
+    selectedProvider,
+    otherProviderAlerts: summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]),
+    identity: projectIdentity(snap, obs.workspace),
+    coverage: projectCoverage(snap),
+    alerts,
+    context: projectContext(snap, provMon.alerts, contextBudgetTokens),
+    series: downsampleContextSeries(snap.context.series, snap.context.compactions),
+    audit: auditState,
+  };
+}
+
+function projectAuditProviderSection(section: ProviderAuditSection): AuditProviderSummaryVM {
+  const sourcesRead = section.sources.filter((s) => s.status === 'read').length;
+  const externalBoundaryCount = section.sources.filter((s) => s.status === 'external_boundary').length;
+  const blockedSensitiveCount = section.sources.filter((s) => s.status === 'blocked_sensitive').length;
+
+  const dc = section.footprint.declaredConfiguration;
+  const sf = section.footprint.staticFilesystem;
+  const rt = section.footprint.observedRuntime;
+
+  const componentsByCategory = Object.entries(dc.byCategory)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([category, count]) => ({ category, count }));
+
+  const overlapCounts = new Map<string, number>();
+  for (const o of section.overlaps) {
+    overlapCounts.set(o.kind, (overlapCounts.get(o.kind) ?? 0) + 1);
+  }
+  const overlapsByKind = [...overlapCounts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([kind, count]) => ({ kind, count }));
+
+  const diagCounts = new Map<string, { code: string; severity: string; count: number }>();
+  for (const d of section.diagnostics) {
+    const k = `${d.severity}:${d.code}`;
+    const existing = diagCounts.get(k);
+    if (existing) existing.count += 1;
+    else diagCounts.set(k, { code: d.code, severity: d.severity, count: 1 });
+  }
+  const diagnosticsByCode = [...diagCounts.values()].sort(
+    (a, b) => a.code.localeCompare(b.code) || a.severity.localeCompare(b.severity)
+  );
+
+  return {
+    provider: section.provider,
+    providerLabel: PROVIDER_META[section.provider].label,
+    ...(section.harnessVersion !== undefined ? { harnessVersion: section.harnessVersion } : {}),
+    harnessTrustStatus: section.harnessTrust.status,
+    staticCoverage: section.coverage.staticStatus,
+    runtimeCoverage: section.coverage.runtimeStatus,
+    sourcesTotal: section.sources.length,
+    sourcesRead,
+    externalBoundaryCount,
+    blockedSensitiveCount,
+    componentsTotal: dc.totalComponents,
+    componentsByCategory,
+    enabledSummary: { ...dc.byEnabledState },
+    staticFootprint: {
+      provenance: sf.provenance,
+      uniqueFilesCount: sf.uniqueFilesCount,
+      uniqueFileBytes: sf.uniqueFileBytes,
+      uniqueUtf8Bytes: sf.uniqueUtf8Bytes,
+      skillMainBytes: sf.skillMainDefinitionBytes,
+      skillCompanionBytes: sf.skillCompanionFilesBytes,
+      symlinkCount: sf.symlinkEntriesCount,
+      externalSymlinkCount: sf.externalSymlinkCount,
+    },
+    declaredFootprint: {
+      provenance: dc.provenance,
+      totalComponents: dc.totalComponents,
+      standalone: dc.standaloneComponents,
+      pluginProvided: dc.pluginProvidedComponents,
+      instructionBytesByScope: Object.entries(dc.instructionFilesUtf8BytesByScope)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([scope, bytes]) => ({ scope, bytes })),
+      skillDefsBytes: dc.skillDefinitionsUtf8Bytes,
+      agentDefsBytes: dc.agentDefinitionsUtf8Bytes,
+    },
+    runtimeFootprint: {
+      provenance: rt.provenance,
+      ...(rt.distinctShapesCount !== undefined ? { distinctShapesCount: rt.distinctShapesCount } : {}),
+      ...(rt.totalApiRequestsObserved !== undefined ? { totalApiRequestsObserved: rt.totalApiRequestsObserved } : {}),
+      ...(rt.exposedToolsLatestCount !== undefined ? { exposedToolsLatestCount: rt.exposedToolsLatestCount } : {}),
+      ...(rt.exposedToolsEagerCount !== undefined ? { exposedEager: rt.exposedToolsEagerCount } : {}),
+      ...(rt.exposedToolsDeferredCount !== undefined ? { exposedDeferred: rt.exposedToolsDeferredCount } : {}),
+      ...(rt.exposedToolsPlaceholderCount !== undefined ? { exposedPlaceholder: rt.exposedToolsPlaceholderCount } : {}),
+      ...(rt.exposedToolsUnknownModeCount !== undefined ? { exposedUnknown: rt.exposedToolsUnknownModeCount } : {}),
+      ...(rt.singleShapeToolsBytes ? { singleShapeToolsBytes: { ...rt.singleShapeToolsBytes } } : {}),
+      ...(rt.derivedCumulativeToolsExposureBytes
+        ? {
+            derivedCumulativeToolsBytes: {
+              value: rt.derivedCumulativeToolsExposureBytes.value,
+              matchedRequestsCount: rt.derivedCumulativeToolsExposureBytes.matchedRequestsCount,
+            },
+          }
+        : {}),
+      ...(rt.systemBlocksLatestBytes
+        ? {
+            systemBlocksLatestBytes: {
+              total: rt.systemBlocksLatestBytes.total,
+              blockCount: rt.systemBlocksLatestBytes.blockCount,
+            },
+          }
+        : {}),
+      ...(rt.codexAdditionalToolsCount !== undefined ? { codexAdditionalToolsCount: rt.codexAdditionalToolsCount } : {}),
+      ...(rt.codexAdditionalToolsSchemaBytes !== undefined
+        ? { codexAdditionalToolsSchemaBytes: rt.codexAdditionalToolsSchemaBytes }
+        : {}),
+      ...(rt.codexBaseInstructionsBytes !== undefined ? { codexBaseInstructionsBytes: rt.codexBaseInstructionsBytes } : {}),
+      tokenAttributionNote: `Token attribution: ${rt.tokenAttribution.status.toUpperCase()} (${rt.tokenAttribution.reason})`,
+    },
+    overlapsTotal: section.overlaps.length,
+    overlapsByKind,
+    runtimeEvidence: {
+      status: section.runtime.status,
+      ...(section.runtime.sessionId !== undefined ? { sessionId: section.runtime.sessionId } : {}),
+      selectionReason: section.runtime.selectionReason,
+      workspaceMatch: section.runtime.workspaceMatch,
+      ambiguous: section.runtime.ambiguous,
+      filesRead: section.runtime.filesRead,
+      exposedToolsCount: section.runtime.exposedTools.length,
+      invokedToolsCount: section.runtime.invokedTools.length,
+      hookExecutionsCount: section.runtime.hookExecutions.length,
+      executedSubagentsCount: section.runtime.executedSubagents.length,
+      configModifiedAfterSession: section.runtime.configModifiedAfterSession,
+      ...(section.runtime.configModifiedAfterSessionNote
+        ? { configModifiedAfterSessionNote: section.runtime.configModifiedAfterSessionNote }
+        : {}),
+    },
+    limitations: [...section.coverage.limitations, ...section.runtime.coverageNotes].slice(0, 12),
+    diagnosticsCount: section.diagnostics.length,
+    diagnosticsByCode,
+  };
+}
+
+/** Projects canonical `HarnessAuditReport` + host-measured `durationMs` without mutating the canonical report. */
+export function buildAuditSummaryViewModel(report: HarnessAuditReport, durationMs: number): AuditSummaryVM {
+  const sections: AuditProviderSummaryVM[] = [];
+  for (const p of report.scopeSummary.providers) {
+    const sec = report.providers[p];
+    if (sec) sections.push(projectAuditProviderSection(sec));
+  }
+  return {
+    schemaVersion: report.schemaVersion,
+    auditedAt: report.auditedAt,
+    durationMs: Math.max(0, Math.round(durationMs)),
+    workspaceStatus: report.workspace.status,
+    ...(report.workspace.path !== undefined ? { workspacePath: report.workspace.path } : {}),
+    vscodeWorkspaceTrusted: report.workspace.vscodeWorkspaceTrusted,
+    providersAudited: [...report.scopeSummary.providers],
+    sections,
+  };
+}
+
+export interface StatusBarState {
+  text: string;
+  tooltip: string;
+  isCritical: boolean;
+}
+
+/**
+ * Aggregates preventive alerts across BOTH providers (`codex` & `claude`) regardless of active UI provider.
+ * Strictly distinguishes init, unavailable, error, idle/no-session, partial/not-evaluable, and 0-active evaluable.
+ * Never claims unverified runtime activity and never uses color for warnings.
+ */
+export function buildStatusBarState(obs: ObservatorySnapshot, mon: MonitoringSnapshot): StatusBarState {
+  const providers: readonly UiProviderId[] = ['codex', 'claude'];
+  let totalCrit = 0;
+  let totalWarn = 0;
+  let totalNotEval = 0;
+  let totalEvaluable = 0;
+  let anyInit = false;
+  let allInit = true;
+  let anyError = false;
+  let allUnavailable = true;
+  let allNoSessionOrUnavailable = true;
+  let anyPartialCoverage = false;
+
+  const tooltipLines: string[] = ['Sentra — Preventive Monitoring (Click to open Sidebar)'];
+
+  for (const p of providers) {
+    const ps = obs.providers[p];
+    const pm = mon.providers[p];
+    const meta = PROVIDER_META[p];
+    const st = STATUS_DISPLAY[ps.identity.status];
+
+    if (ps.identity.status === 'initializing') anyInit = true;
+    else allInit = false;
+    if (ps.identity.status === 'error') anyError = true;
+    if (ps.identity.status !== 'unavailable') allUnavailable = false;
+    if (ps.identity.status !== 'unavailable' && ps.identity.status !== 'no_session') {
+      allNoSessionOrUnavailable = false;
+    }
+    if (ps.coverage.level === 'partial' || ps.coverage.level === 'snapshot_only') {
+      anyPartialCoverage = true;
+    }
+
+    let pCrit = 0;
+    let pWarn = 0;
+    const activeNotes: string[] = [];
+    for (const a of pm.alerts) {
+      if (a.state === 'active') {
+        totalEvaluable += 1;
+        if (a.severity === 'critical') {
+          totalCrit += 1;
+          pCrit += 1;
+          activeNotes.push(`× CRIT ${a.ruleId}`);
+        } else if (a.severity === 'warning') {
+          totalWarn += 1;
+          pWarn += 1;
+          const phase = a.ruleId === 'agentic_intensity' && a.evidence.turnPhase ? ` [${String(a.evidence.turnPhase)}]` : '';
+          activeNotes.push(`▲ WARN ${a.ruleId}${phase}`);
+        }
+      } else if (a.state === 'resolved') {
+        totalEvaluable += 1;
+      } else {
+        totalNotEval += 1;
+      }
+    }
+
+    const alertText =
+      activeNotes.length > 0
+        ? activeNotes.join(', ')
+        : pCrit === 0 && pWarn === 0
+          ? '0 active alerts'
+          : '';
+    tooltipLines.push(
+      `${meta.short}: ${st.code} (${ps.coverage.level}) · ${alertText}`
+    );
+  }
+
+  let text: string;
+  let isCritical = false;
+
+  if (totalCrit > 0) {
+    isCritical = true;
+    text = totalWarn > 0 ? `SENTRA · × ${totalCrit} CRIT ▲ ${totalWarn}` : `SENTRA · × ${totalCrit} CRIT`;
+  } else if (totalWarn > 0) {
+    text = `SENTRA · ▲ ${totalWarn} WARN`;
+  } else if (allInit || (anyInit && allNoSessionOrUnavailable)) {
+    text = 'SENTRA · INIT';
+  } else if (anyError) {
+    text = 'SENTRA · × ERR';
+  } else if (allUnavailable) {
+    text = 'SENTRA · — UNAVAIL';
+  } else if (allNoSessionOrUnavailable) {
+    text = 'SENTRA · ○ NO SESS';
+  } else if (anyPartialCoverage || totalNotEval > 0 || totalEvaluable === 0) {
+    // Never represent incomplete coverage or non-evaluable rules as verified nominal state.
+    text = 'SENTRA · □ 0 ACT (PARTIAL)';
+  } else {
+    text = 'SENTRA · ■ 0 ALERTS';
+  }
+
+  return { text, tooltip: tooltipLines.join('\n'), isCritical };
+}
+
+/** Compact signature for Sidebar IPC deduplication (ignores pure wall-clock `updatedAtMs`/`ageMs`). */
+export function sidebarViewModelSignature(vm: SidebarViewModel): string {
+  return JSON.stringify({
+    p: vm.selectedProvider,
+    o: vm.otherProviderAlerts,
+    id: [
+      vm.identity.status,
+      vm.identity.sessionId,
+      vm.identity.currentModel,
+      vm.identity.ambiguous,
+      vm.identity.candidateCount,
+      vm.identity.lastError,
+      vm.identity.workspace,
+      vm.identity.workspaceMatch,
+      vm.identity.isHistoricalSession,
+    ],
+    cov: [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.notes.length],
+    al: vm.activeAlerts.map((a) => [a.id, a.severity, a.observedDisplay, a.turnPhase, a.summary]),
+    ne: vm.notEvaluableCount,
+    ctx: [
+      vm.context.currentTokens,
+      vm.context.windowTokens,
+      vm.context.occupancyPercent,
+      vm.context.budget.budgetTokens,
+      vm.context.budget.overBudget,
+      vm.context.budget.cumulativeExcessTokens,
+      vm.context.budget.theoreticalInputReductionPercent,
+      vm.context.budget.coverage,
+      vm.context.isFromLatestInference,
+      vm.context.alertSeverity,
+    ],
+    ser: [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length],
+    br: [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio, vm.burnRate.alertSeverity],
+    sub: [
+      vm.subscription.freshness,
+      vm.subscription.lastObservedAtMs,
+      vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertSeverity]),
+    ],
+    lt: vm.lastTurn,
+  });
+}
+
+/** Compact signature for Dashboard IPC deduplication (avoids serializing raw canonical collections). */
+export function dashboardViewModelSignature(vm: DashboardViewModel): string {
+  return JSON.stringify({
+    v: vm.activeView,
+    p: vm.selectedProvider,
+    o: vm.otherProviderAlerts,
+    id: [
+      vm.identity.status,
+      vm.identity.sessionId,
+      vm.identity.currentModel,
+      vm.identity.runtimePid,
+      vm.identity.runtimeStatus,
+      vm.identity.ambiguous,
+      vm.identity.candidateCount,
+      vm.identity.lastError,
+      vm.identity.workspace,
+      vm.identity.workspaceMatch,
+      vm.identity.isHistoricalSession,
+    ],
+    cov: [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.inferencesWithConflicts, vm.coverage.hasSnapshotDiscrepancy],
+    al: vm.alerts.map((a) => [a.id, a.state, a.severity, a.observedDisplay, a.turnPhase, a.coverageStatus, a.coverageReason]),
+    ctx: [
+      vm.context.currentTokens,
+      vm.context.windowTokens,
+      vm.context.occupancyPercent,
+      vm.context.budget.budgetTokens,
+      vm.context.budget.overBudget,
+      vm.context.budget.cumulativeExcessTokens,
+      vm.context.budget.theoreticalInputReductionPercent,
+      vm.context.budget.coverage,
+      vm.context.isFromLatestInference,
+    ],
+    ser: [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length],
+    aud:
+      vm.audit.status === 'completed'
+        ? ['completed', vm.audit.summary.auditedAt, vm.audit.summary.durationMs]
+        : vm.audit.status === 'error'
+          ? ['error', vm.audit.message]
+          : [vm.audit.status, vm.audit.workspacePath],
+  });
+}

@@ -917,3 +917,55 @@ test('Concurrent runHarnessAudit calls with different options remain isolated an
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Compact Markdown formatter emits 6 structured sections, omits non-relevant bulk inventory, aggregates diagnostics, and stays deterministic', async () => {
+  const tmp = mkTmp('sentra-audit-compact-md-');
+  const codexHome = path.join(tmp, '.codex');
+  const ws = path.join(tmp, 'ws');
+  try {
+    // 25 bulk static skills (not involved in overlaps or runtime) + 1 workspace instruction file + 5 invalid YAML skills
+    for (let i = 0; i < 25; i += 1) {
+      writeFile(path.join(codexHome, 'skills', `bulk-skill-${i}`, 'SKILL.md'), `---\nname: bulk-skill-${i}\n---\nbody\n`);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      writeFile(path.join(codexHome, 'skills', `yaml-err-${i}`, 'SKILL.md'), `---\nname: yaml-err-${i}\ndesc: |\n  multiline\n---\nbody\n`);
+    }
+    writeFile(path.join(ws, 'AGENTS.md'), '# Project instructions\n');
+
+    const report = await runHarnessAudit({
+      providers: ['codex'],
+      workspace: ws,
+      codexHome,
+      homeDir: tmp,
+      managedCodexDirs: [],
+      nowMs: () => 1_760_000_000_000,
+    });
+
+    const md = formatAuditReportMarkdown(report);
+    const md2 = formatAuditReportMarkdown(report);
+    assert.equal(md, md2, 'Compact Markdown output must be strictly deterministic');
+
+    for (const heading of [
+      '## 01 / Configuration Overview',
+      '## 02 / Context Footprint',
+      '## 03 / Runtime Exposure & Utilization',
+      '## 04 / Structural Findings',
+      '## 05 / Relevant Components',
+      '## 06 / Coverage & Limitations',
+    ]) {
+      assert.ok(md.includes(heading), `Missing required section: ${heading}`);
+    }
+
+    // Bulk non-relevant skills must NOT be dumped individually in Markdown (they stay in JSON)
+    assert.equal(md.includes('bulk-skill-12'), false, 'Bulk static skill must not be duplicated in compact Markdown');
+    assert.ok(formatAuditReportJson(report).includes('bulk-skill-12'), 'Full inventory must remain intact in JSON');
+    // Core instruction file IS included in 05 / Relevant Components
+    assert.ok(md.includes('AGENTS.md'), 'Core instruction file must be preserved in Relevant Components');
+    // Repeated yaml_frontmatter_unsupported diagnostics (5) are aggregated into a single row with count 5
+    assert.ok(md.includes('`yaml_frontmatter_unsupported` | 5 |'), 'Repeated diagnostics must be aggregated with cardinality');
+    // No runtime session -> explicit no_session status without crashing
+    assert.ok(md.includes('`no_session`'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

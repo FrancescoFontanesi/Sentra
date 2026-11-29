@@ -16,6 +16,24 @@
   "type": "commonjs",
   "main": "./out/src/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sentra",
+          "title": "Sentra",
+          "icon": "media/sentra-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "sentra": [
+        {
+          "type": "webview",
+          "id": "sentra.sidebarView",
+          "name": "Telemetry HUD"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "sentra.verifyInstallation",
@@ -24,14 +42,45 @@
       {
         "command": "sentra.runHarnessAudit",
         "title": "Sentra: Run Harness Audit"
+      },
+      {
+        "command": "sentra.openDashboard",
+        "title": "Sentra: Open Dashboard"
+      },
+      {
+        "command": "sentra.openAuditor",
+        "title": "Sentra: Open Harness Auditor"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Sentra",
+      "properties": {
+        "sentra.contextBudget.codex": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "description": "Personal per-inference context token budget for Codex (e.g. 120000). Set to null to disable."
+        },
+        "sentra.contextBudget.claude": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "description": "Personal per-inference context token budget for Claude Code (e.g. 120000). Set to null to disable."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
-    "build": "tsc -p .",
+    "build": "tsc -p . && tsc -p tsconfig.webview.json",
     "watch": "tsc -watch -p .",
-    "typecheck": "tsc --noEmit -p .",
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p tsconfig.webview.json",
     "test": "npm run build && node --test \"out/test/**/*.test.js\"",
     "package": "vsce package"
   },

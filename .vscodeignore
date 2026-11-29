@@ -7,4 +7,5 @@ out/test/**
 **/*.map
 **/*.ts
 tsconfig.json
+tsconfig.webview.json
 *.vsix

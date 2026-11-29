@@ -149,6 +149,25 @@ export interface ContextEvolution {
   contextOccupancyPercent?: number;
 }
 
+export type ContextBudgetCoverage = 'disabled' | 'complete' | 'partial' | 'unavailable';
+
+export interface ContextBudgetMetrics {
+  enabled: boolean;
+  budgetTokens: number | null;
+  currentContextTokens: number | null;
+  currentExcessTokens: number | null;
+  overBudget: boolean;
+  budgetOccupancyPercent: number | null;
+  observedInputTokens: number | null;
+  cumulativeExcessTokens: number | null;
+  hypotheticalCappedInputTokens: number | null;
+  theoreticalInputReductionPercent: number | null;
+  includedInferenceCount: number;
+  excludedInferenceCount: number;
+  overBudgetInferenceCount: number;
+  coverage: ContextBudgetCoverage;
+}
+
 export interface BurnRateWindowSummary {
   inputTokensPerMin?: number;
   outputTokensPerMin?: number;
@@ -994,7 +1013,6 @@ function resolveStatus(
   }
 
   if (provider === 'claude') {
-    const runtimePresent = selection.reason === 'runtime_workspace' || selection.reason === 'runtime_active';
     let rtEv: SentraState['lifecycleEvents'][string] | undefined;
     if (primarySession) {
       let latestRtTs = -Infinity;
@@ -1007,6 +1025,10 @@ function resolveStatus(
         }
       }
     }
+    const runtimePresent =
+      selection.reason === 'runtime_workspace' ||
+      selection.reason === 'runtime_active' ||
+      (rtEv !== undefined && selection.sources.some((s) => s.kind === 'runtime_session'));
     const runtimePid = rtEv?.nativeIds.pid;
     const runtimeStatus = asStr(rtEv?.details.status);
 
@@ -1032,6 +1054,18 @@ function resolveStatus(
       };
     }
 
+    if (
+      selection.reason === 'activity_recent' &&
+      lastActivityAtMs !== undefined &&
+      nowMs - lastActivityAtMs <= RUNTIME_ACTIVITY_WINDOW_MS
+    ) {
+      return {
+        status: 'recent',
+        activityEvidence: 'recent_transcript',
+        runtimePresent: false,
+      };
+    }
+
     return {
       status: 'idle',
       activityEvidence: 'historical_fallback',
@@ -1039,8 +1073,15 @@ function resolveStatus(
     };
   }
 
-  // Codex has no process-level PID evidence; never report `'active'` solely from rollout mtime.
+  // Codex has no process-level PID evidence; never report `'active'` solely from rollout activity/mtime.
   if (selection.reason === 'runtime_workspace' || selection.reason === 'runtime_active') {
+    return { status: 'recent', activityEvidence: 'recent_transcript', runtimePresent: false };
+  }
+  if (
+    selection.reason === 'activity_recent' &&
+    lastActivityAtMs !== undefined &&
+    nowMs - lastActivityAtMs <= 15 * 60 * 1000
+  ) {
     return { status: 'recent', activityEvidence: 'recent_transcript', runtimePresent: false };
   }
   return { status: 'idle', activityEvidence: 'historical_fallback', runtimePresent: false };
@@ -1275,6 +1316,114 @@ export function computeProviderMetrics(
     burnRate,
     subscription,
   };
+}
+
+const MAX_BUDGET_CACHE_PER_SERIES = 8;
+const budgetMetricsCache = new WeakMap<readonly ContextPoint[], Map<number, ContextBudgetMetrics>>();
+
+/**
+ * Deterministic, retrospective Context Budget simulation computed strictly over the full,
+ * un-decimated, deduplicated primary-session observations (`context.series`).
+ * Excludes server-side multi-iteration aggregates and points with missing input tokens.
+ * Assumes identical inference count with per-inference input capped at `budgetTokens`;
+ * does NOT represent guaranteed usage, quota, or cost savings.
+ */
+export function computeContextBudgetMetrics(
+  context: ContextEvolution,
+  budgetTokens: number | null | undefined
+): ContextBudgetMetrics {
+  const validBudget =
+    typeof budgetTokens === 'number' && Number.isFinite(budgetTokens) && budgetTokens >= 1000
+      ? Math.round(budgetTokens)
+      : null;
+
+  if (validBudget === null) {
+    return {
+      enabled: false,
+      budgetTokens: null,
+      currentContextTokens: context.currentContextTokens ?? null,
+      currentExcessTokens: null,
+      overBudget: false,
+      budgetOccupancyPercent: null,
+      observedInputTokens: null,
+      cumulativeExcessTokens: null,
+      hypotheticalCappedInputTokens: null,
+      theoreticalInputReductionPercent: null,
+      includedInferenceCount: 0,
+      excludedInferenceCount: 0,
+      overBudgetInferenceCount: 0,
+      coverage: 'disabled',
+    };
+  }
+
+  let byBudget = budgetMetricsCache.get(context.series);
+  if (byBudget?.has(validBudget)) {
+    return byBudget.get(validBudget)!;
+  }
+
+  let observedInput = 0;
+  let cumulativeExcess = 0;
+  let includedCount = 0;
+  let excludedCount = 0;
+  let overBudgetCount = 0;
+
+  for (const pt of context.series) {
+    if (pt.isAggregatedServerSide || pt.totalInputTokens === undefined || !Number.isFinite(pt.totalInputTokens)) {
+      excludedCount += 1;
+      continue;
+    }
+    includedCount += 1;
+    const input = Math.max(0, pt.totalInputTokens);
+    observedInput += input;
+    if (input > validBudget) {
+      cumulativeExcess += input - validBudget;
+      overBudgetCount += 1;
+    }
+  }
+
+  const currentContextTokens = context.currentContextTokens ?? null;
+  const currentExcessTokens =
+    currentContextTokens !== null ? Math.max(0, currentContextTokens - validBudget) : null;
+  const overBudget = currentContextTokens !== null && currentContextTokens > validBudget;
+  const budgetOccupancyPercent =
+    currentContextTokens !== null ? Number(((currentContextTokens / validBudget) * 100).toFixed(1)) : null;
+
+  const coverage: ContextBudgetCoverage =
+    includedCount === 0
+      ? 'unavailable'
+      : excludedCount > 0 || !context.isCurrentContextFromLatestInference
+        ? 'partial'
+        : 'complete';
+
+  const result: ContextBudgetMetrics = {
+    enabled: true,
+    budgetTokens: validBudget,
+    currentContextTokens,
+    currentExcessTokens,
+    overBudget,
+    budgetOccupancyPercent,
+    observedInputTokens: includedCount > 0 ? observedInput : null,
+    cumulativeExcessTokens: includedCount > 0 ? cumulativeExcess : null,
+    hypotheticalCappedInputTokens: includedCount > 0 ? observedInput - cumulativeExcess : null,
+    theoreticalInputReductionPercent:
+      includedCount > 0 && observedInput > 0
+        ? Number(((cumulativeExcess / observedInput) * 100).toFixed(1))
+        : null,
+    includedInferenceCount: includedCount,
+    excludedInferenceCount: excludedCount,
+    overBudgetInferenceCount: overBudgetCount,
+    coverage,
+  };
+
+  if (!byBudget) {
+    byBudget = new Map();
+    budgetMetricsCache.set(context.series, byBudget);
+  } else if (byBudget.size >= MAX_BUDGET_CACHE_PER_SERIES) {
+    const oldest = byBudget.keys().next().value;
+    if (oldest !== undefined) byBudget.delete(oldest);
+  }
+  byBudget.set(validBudget, result);
+  return result;
 }
 
 /**

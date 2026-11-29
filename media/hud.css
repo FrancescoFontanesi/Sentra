@@ -1,0 +1,1455 @@
+/* Sentra — Cyber Nihilism Technical HUD Stylesheet (Cycle 01: Open Composition, Bespoke Instrumentation, Kinetic Grammar) */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 1.3;
+  font-weight: 500;
+  -webkit-font-smoothing: antialiased;
+}
+#root {
+  container-type: inline-size;
+  container-name: hud;
+  min-height: 100%;
+}
+
+::selection {
+  background: var(--ink);
+  color: var(--ground);
+}
+
+/* 1-bit scrollbars (Only-One-Chat) */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: var(--ground);
+  border-left: var(--stroke-hairline) solid var(--line);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border: 2px solid var(--ground);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink);
+}
+
+/* ── Typography (Explicit Rajdhani HUD headers/KPIs + JetBrains Mono technical metadata) ── */
+.t-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.t-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.t-hud-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.t-micro {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.t-data {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.t-num-lg {
+  font-family: var(--font-display);
+  font-size: 32px;
+  line-height: 0.96;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.t-num-md {
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.mut {
+  color: var(--ink-muted);
+}
+.dim {
+  color: var(--ink-disabled);
+}
+.crit-ink,
+.attn-ink {
+  color: var(--attention);
+}
+
+/* ── Shells (open black ground, zero card-itis) ── */
+.shell {
+  min-height: 100vh;
+  background: var(--ground);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+}
+/* ── Sidebar (ADR-007 §16) — Cyber Nihilism L0: one column, spacing only from --space-*.
+   Mono 11px uppercase for labels and metadata, mono 13px for data, Rajdhani ≥16px for text and figures.
+   The recent-context chart is the only flexible block: it absorbs the leftover height. ── */
+.shell--sidebar {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+  padding: var(--space-3);
+  gap: var(--space-2);
+}
+.shell--sidebar > * {
+  flex-shrink: 0;
+}
+.shell--sidebar[data-fit='overflow'] {
+  overflow-y: auto;
+}
+.sb-banner:empty {
+  display: none;
+}
+[hidden] {
+  display: none !important;
+}
+.shell--sidebar .wordmark__name {
+  font-size: 20px;
+}
+.shell--sidebar .hud-rule {
+  height: 5px;
+  margin: 0 calc(-1 * var(--space-1));
+  width: calc(100% + 2 * var(--space-1));
+}
+.shell--sidebar .hud-rule::before {
+  top: 2px;
+}
+.shell--sidebar .hud-rule::after {
+  background:
+    var(--p) left 0 top 2px / 5px 1px no-repeat,
+    var(--p) left 2px top 0 / 1px 5px no-repeat,
+    var(--p) right 0 top 2px / 5px 1px no-repeat,
+    var(--p) right 2px top 0 / 1px 5px no-repeat;
+}
+.sb-sec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+/* Section separators share the spare height with the chart: 16px of air at least, 40px at most per side */
+.sb-div {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-height: calc(5px + 2 * var(--space-2));
+  max-height: calc(5px + 2 * var(--space-5));
+}
+.sb-sec__head {
+  margin-bottom: var(--space-1);
+}
+.sb-sec__head,
+.sb-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Labels & metadata — Tag / t-label: mono 11px, uppercase, 0.14em */
+.sb-tag,
+.sb-aside,
+.sb-note,
+.sb-kv__k,
+.sb-big__unit {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sb-tag {
+  white-space: nowrap;
+}
+.sb-tag b {
+  font-weight: 500;
+  color: var(--ink);
+}
+.sb-aside {
+  text-align: right;
+}
+.sb-kv__k {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Data — t-data: mono 13px */
+.sb-kv__v,
+.sb-split {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sb-split {
+  color: var(--ink-muted);
+  white-space: normal;
+}
+.sb-split b {
+  font-weight: 400;
+  color: var(--ink);
+}
+
+/* Text — Rajdhani, never below 16px */
+.sb-text,
+.sb-strong {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+.sb-strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* Figures — Rajdhani, weight 500 on Signal */
+.sb-big {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+.sb-big__num {
+  font-family: var(--font-display);
+  font-size: 40px;
+  line-height: 40px;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.sb-big--md .sb-big__num {
+  font-size: 32px;
+  line-height: 32px;
+}
+
+/* Personal limit — Meter: hairline track, solid ink fill; red beyond the limit; ink tick on the limit.
+   The whole box is the wheel target. */
+.sb-limitbox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  cursor: ns-resize;
+}
+.sb-limitbox .cn-btn--bare {
+  margin-right: calc(-1 * var(--space-2));
+  cursor: pointer;
+}
+.sb-limit {
+  position: relative;
+  height: 8px;
+  border: var(--stroke-hairline) solid var(--line-strong);
+  margin: var(--space-1) 0;
+}
+.sb-limit__fill,
+.sb-limit__over {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+}
+.sb-limit__fill {
+  background: var(--ink);
+}
+.sb-limit__over {
+  background: var(--critical);
+}
+.sb-limit__tick {
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  width: 1px;
+  margin-left: -1px;
+  background: var(--ink);
+}
+
+/* Recent context chart */
+.sb-chartbox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  /* Grows faster than the separators, but never past ~36% of the width (180px at most) */
+  flex: 2 1 136px;
+  min-height: 80px;
+  max-height: min(180px, 36cqw + 40px);
+}
+.sb-chart {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 40px;
+}
+.sb-chart__svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+.sb-chart__tick {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  fill: var(--ink-muted);
+}
+
+/* Quota rows */
+.sb-quota,
+.sb-qrow {
+  display: flex;
+  flex-direction: column;
+}
+.sb-quota {
+  gap: var(--space-2);
+}
+.sb-qrow {
+  gap: var(--space-1);
+}
+
+/* Attention list: glyph column, title, plain-language detail */
+.sb-attn {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.sb-attn__item {
+  display: grid;
+  grid-template-columns: var(--space-3) minmax(0, 1fr);
+  column-gap: var(--space-2);
+}
+.sb-attn__item > .sb-strong,
+.sb-attn__item > .sb-text {
+  grid-column: 2;
+}
+.sb-attn__glyph {
+  grid-row: 1;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink);
+}
+.sb-attn__item.is-crit .sb-attn__glyph,
+.sb-attn__item.is-crit .sb-strong {
+  color: var(--critical);
+}
+.sb-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-right: calc(-1 * var(--space-2));
+}
+.shell--sidebar .state-strip {
+  padding: var(--space-2) var(--space-3);
+  gap: var(--space-1);
+  align-items: flex-start;
+}
+
+/* Fit levels (set by SidebarView.fit, cumulative): tighten, then move secondary lines to tooltips.
+   No figure, limit or condition title is ever removed. */
+.shell--sidebar[data-fit='1'],
+.shell--sidebar[data-fit='2'],
+.shell--sidebar[data-fit='3'],
+.shell--sidebar[data-fit='4'],
+.shell--sidebar[data-fit='5'],
+.shell--sidebar[data-fit='6'],
+.shell--sidebar[data-fit='overflow'] {
+  gap: var(--space-1);
+}
+.shell--sidebar:not([data-fit='0']) .sb-sec__head {
+  margin-bottom: 0;
+}
+.shell--sidebar:not([data-fit='0']) .sb-div {
+  min-height: 5px;
+}
+.shell--sidebar:not([data-fit='0']) .sb-big__num {
+  font-size: 32px;
+  line-height: 32px;
+}
+.shell--sidebar:not([data-fit='0']) .sb-big--md .sb-big__num {
+  font-size: 24px;
+  line-height: 24px;
+}
+/* 2: attention details move to tooltips */
+.shell--sidebar:is([data-fit='2'], [data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-attn__item > .sb-text {
+  display: none;
+}
+.shell--sidebar:is([data-fit='2'], [data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-attn {
+  gap: var(--space-1);
+}
+/* 3: quota keeps its percentages, drops the cell meters */
+.shell--sidebar:is([data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-qrow .nticks {
+  display: none;
+}
+.shell--sidebar:is([data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-quota {
+  gap: 0;
+}
+
+/* 4: the 5-minute comparison becomes a short delta beside the figure */
+.shell--sidebar:is([data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-rate-delta {
+  display: none;
+}
+/* 5: the chart loses its caption and shrinks to a strip (it still takes any spare height) */
+.shell--sidebar:is([data-fit='5'], [data-fit='6'], [data-fit='overflow']) > .sb-chartbox {
+  min-height: 32px;
+}
+.shell--sidebar:is([data-fit='5'], [data-fit='6'], [data-fit='overflow']) > .sb-chartbox > .sb-kv {
+  display: none;
+}
+.shell--sidebar:is([data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-chart {
+  min-height: 32px;
+}
+/* 6: the chart goes; current context and limit stay as figures */
+.shell--sidebar:is([data-fit='6'], [data-fit='overflow']) > .sb-chartbox {
+  display: none;
+}
+.sb-big__delta {
+  display: none;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.shell--sidebar:is([data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-big__delta {
+  display: inline;
+}
+
+@container hud (min-width: 400px) {
+  .shell--sidebar {
+    padding: var(--space-4);
+  }
+  .sb-big__num {
+    font-size: 48px;
+    line-height: 48px;
+  }
+}
+.shell--dashboard {
+  padding: var(--space-3) var(--space-4) var(--space-5);
+  gap: var(--space-3);
+  max-width: 1440px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+/* ── One-shot entrances (Only-One-Chat motion grammar) ── */
+@keyframes intro-shutter {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+@keyframes intro-build {
+  from {
+    clip-path: inset(0 20% 0 20%);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+@keyframes view-wipe {
+  from {
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+@keyframes alert-pulse {
+  0%, 50% {
+    background: var(--ink);
+    color: var(--ground);
+  }
+  25%, 100% {
+    background: transparent;
+    color: var(--ink);
+  }
+}
+@keyframes crit-pulse {
+  0%, 50% {
+    background: var(--critical);
+    color: var(--ground);
+  }
+  25%, 100% {
+    background: transparent;
+    color: var(--critical);
+  }
+}
+.anim-shutter {
+  animation: intro-shutter 300ms var(--ease-step) both;
+}
+.anim-build {
+  animation: intro-build 320ms var(--ease-step) both;
+}
+.anim-view {
+  animation: view-wipe 200ms var(--ease-step) both;
+}
+.anim-alert-pulse {
+  animation: alert-pulse 360ms steps(1) both;
+}
+.anim-crit-pulse {
+  animation: crit-pulse 360ms steps(1) both;
+}
+/* ── + Terminal broken hairline divider (Only-One-Chat / Lattice) ── */
+.hud-rule {
+  position: relative;
+  height: 7px;
+  width: 100%;
+  flex: none;
+  --rule-c: var(--line);
+  --plus-c: var(--ink-disabled);
+}
+.hud-rule--strong {
+  --rule-c: var(--line-strong);
+  --plus-c: var(--ink-muted);
+}
+.hud-rule::before {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 7px;
+  right: 7px;
+  height: 1px;
+  background: var(--rule-c);
+}
+.hud-rule::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  --p: linear-gradient(var(--plus-c), var(--plus-c));
+  background:
+    var(--p) left 0 top 3px / 7px 1px no-repeat,
+    var(--p) left 3px top 0 / 1px 7px no-repeat,
+    var(--p) right 0 top 3px / 7px 1px no-repeat,
+    var(--p) right 3px top 0 / 1px 7px no-repeat;
+}
+
+/* ── Selective Telemetry Stage Frame (corner L-brackets, ONLY for major analytical stages) ── */
+.hud-stage {
+  position: relative;
+  border: var(--stroke-hairline) solid var(--line);
+  background: var(--ground);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.hud-stage::before,
+.hud-stage::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  left: -1px;
+  right: -1px;
+  height: 8px;
+  --c: var(--ink-muted);
+  --b: linear-gradient(var(--c), var(--c));
+}
+.hud-stage::before {
+  top: -1px;
+  background:
+    var(--b) left 0 top 0 / 8px 1px no-repeat,
+    var(--b) left 0 top 0 / 1px 8px no-repeat,
+    var(--b) right 0 top 0 / 8px 1px no-repeat,
+    var(--b) right 0 top 0 / 1px 8px no-repeat;
+}
+.hud-stage::after {
+  bottom: -1px;
+  background:
+    var(--b) left 0 bottom 0 / 8px 1px no-repeat,
+    var(--b) left 0 bottom 0 / 1px 8px no-repeat,
+    var(--b) right 0 bottom 0 / 8px 1px no-repeat,
+    var(--b) right 0 bottom 0 / 1px 8px no-repeat;
+}
+
+/* ── Buttons (Only-One-Chat bare ink-wipe + crisp outline/primary) ── */
+.cn-btn {
+  all: unset;
+  box-sizing: border-box;
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: var(--stroke-hairline) solid var(--ink);
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-step), color var(--dur-micro) var(--ease-step);
+}
+.cn-btn:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--ground);
+}
+.cn-btn--primary {
+  background: var(--ink);
+  color: var(--ground);
+}
+.cn-btn--primary:hover:not(:disabled) {
+  background: var(--ground);
+  color: var(--ink);
+}
+.cn-btn--bare {
+  border-color: transparent;
+  padding: var(--space-1) var(--space-2);
+  background: transparent;
+  color: var(--ink);
+}
+.cn-btn--bare::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--ink);
+  transform: scaleX(0);
+  transform-origin: left;
+  z-index: -1;
+}
+.cn-btn--bare:hover:not(:disabled),
+.cn-btn--bare:focus-visible:not(:disabled) {
+  background: transparent;
+  color: var(--ground);
+}
+.cn-btn--bare:hover:not(:disabled)::before,
+.cn-btn--bare:focus-visible:not(:disabled)::before {
+  transform: scaleX(1);
+  animation: bare-wipe 180ms steps(8, end) both;
+}
+@keyframes bare-wipe {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+.cn-btn:disabled {
+  border-color: var(--ink-disabled);
+  color: var(--ink-disabled);
+  background: var(--ground);
+  cursor: not-allowed;
+}
+.cn-btn--bare:disabled {
+  border-color: transparent;
+}
+.cn-btn:focus-visible {
+  outline: var(--stroke-focus) solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* ── Minimal Status Marks (glyph + code, tiered attention hierarchy) ── */
+.mark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.mark--ink {
+  color: var(--ink);
+}
+.mark--invert {
+  background: var(--ink);
+  color: var(--ground);
+  padding: 0 var(--space-1);
+  font-weight: 700;
+}
+/* Tier 1: Critical slab (highest urgency) */
+.mark--crit {
+  background: var(--critical);
+  color: var(--ground);
+  padding: 0 var(--space-1);
+  font-weight: 700;
+}
+/* Tier 2: Controlled attention outline (mismatch, important callout — never competes with Critical slab) */
+.mark--attn {
+  border: var(--stroke-hairline) solid var(--attention);
+  color: var(--attention);
+  padding: 0 var(--space-1);
+  font-weight: 600;
+}
+/* Tier 2b: Quiet red attention ink (stale/expired cue, non-zero overlap emphasis) */
+.mark--crit-ink,
+.mark--attn-ink {
+  color: var(--attention);
+  font-weight: 600;
+}
+.mark--outline {
+  border: var(--stroke-hairline) solid var(--line-strong);
+  padding: 0 var(--space-1);
+  color: var(--ink);
+}
+
+/* ── Top bars & Navigation (Rajdhani HUD nav + compact single-source provider pill) ── */
+.top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.wordmark__name {
+  font-family: var(--font-display);
+  font-size: 21px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.nav-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.nav-tab {
+  all: unset;
+  box-sizing: border-box;
+  position: relative;
+  padding: var(--space-1) 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  transition: color var(--dur-micro) var(--ease-step), border-color var(--dur-short) var(--ease-step);
+}
+.nav-tab:hover {
+  color: var(--ink);
+}
+.nav-tab[aria-selected='true'] {
+  color: var(--ink);
+  font-weight: 700;
+  border-bottom-color: var(--ink);
+}
+.nav-tab:focus-visible {
+  outline: var(--stroke-focus) solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* Compact read-only provider readout in Dashboard (synced to Sidebar single source of truth) */
+.dash-prov-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.dash-prov-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: var(--stroke-hairline) solid var(--ink);
+}
+.dash-prov-pill__code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--ink-muted);
+}
+.dash-prov-pill__name {
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+/* ── Dynamic Cyclic Provider Dial (compact bracketed focus selector) ── */
+/* ── Provider selector — Swiss Index (sidebar header) ── */
+.si {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  user-select: none;
+}
+.si:focus-visible {
+  outline: var(--stroke-focus) solid var(--ink);
+  outline-offset: 3px;
+}
+.si__row,
+.si__main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.si__meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.si__index {
+  color: var(--ink);
+}
+/* Fixed-height clip: the name slides through it without moving anything else */
+.si__namebox {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--si-name-size);
+  overflow: hidden;
+  cursor: pointer;
+  /* One size for every provider, set so CLAUDE CODE fits beside the chevron */
+  --si-name-size: clamp(28px, 11.5cqw, 48px);
+}
+.si__name {
+  position: absolute;
+  inset: 0 auto 0 0;
+  max-width: 100%;
+  font-family: var(--font-display);
+  font-size: var(--si-name-size);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.si__next {
+  all: unset;
+  box-sizing: border-box;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-step), color var(--dur-micro) var(--ease-step);
+}
+.si__next:hover,
+.si__next:active {
+  background: var(--ink);
+  color: var(--ground);
+}
+.si__next:focus-visible {
+  outline: var(--stroke-focus) solid var(--ink);
+  outline-offset: -4px;
+}
+/* Two-position linear indicator: hairline track, ink bar on the selected half */
+.si__track {
+  position: relative;
+  height: 3px;
+}
+.si__track::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 1px;
+  height: 1px;
+  background: var(--line-strong);
+}
+.si__bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 50%;
+  height: 3px;
+  background: var(--ink);
+  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* ── Reveal "construct" (opening sequence): hairlines draw, the block lands in four bands,
+   the lines decay solid → dashed → gone. Static state = revealed, so no-animation is safe. ── */
+.rv {
+  position: relative;
+}
+.rv::before,
+.rv::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+}
+.rv::before {
+  inset: 0;
+  z-index: 2;
+  background: var(--ground);
+  clip-path: inset(100% 0 0 0);
+  animation: rv-veil calc(4 * var(--tempo-step, 60ms)) steps(4, end) both;
+  animation-delay: calc(var(--rv-delay, 0ms) + 6 * var(--tempo-step, 60ms));
+}
+.rv::after {
+  inset: 0 calc(-1 * var(--space-2));
+  z-index: 3;
+  border: var(--stroke-hairline) solid var(--ink);
+  visibility: hidden;
+  animation: rv-lines calc(12 * var(--tempo-step, 60ms)) both;
+  animation-delay: var(--rv-delay, 0ms);
+}
+@keyframes rv-veil {
+  from {
+    clip-path: inset(0 0 0 0);
+  }
+  to {
+    clip-path: inset(100% 0 0 0);
+  }
+}
+@keyframes rv-lines {
+  0% {
+    visibility: visible;
+    clip-path: inset(0 100% 100% 0);
+    animation-timing-function: steps(6, end);
+  }
+  40% {
+    visibility: visible;
+    clip-path: inset(0 0 0 0);
+    border-style: solid;
+    animation-timing-function: steps(1, end);
+  }
+  70%,
+  99% {
+    visibility: visible;
+    clip-path: inset(0 0 0 0);
+    border-style: dashed;
+  }
+  100% {
+    visibility: hidden;
+    clip-path: inset(0 0 0 0);
+  }
+}
+/* The context trace draws itself once */
+.sb-chart.is-intro .sb-chart__line {
+  stroke-dasharray: 1;
+  animation: rv-trace calc(12 * var(--tempo-step, 60ms)) steps(12, end) both;
+  animation-delay: calc(var(--rv-delay, 0ms) + 10 * var(--tempo-step, 60ms));
+}
+@keyframes rv-trace {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* ── Nihil Vertical-Tick Segmented Meter (battery-telemetry.png CPU/RAM style) ── */
+.nticks {
+  display: grid;
+  grid-template-columns: repeat(var(--nt-count, 20), minmax(0, 1fr));
+  align-items: end;
+  gap: var(--space-1);
+  height: 11px;
+}
+.nticks i {
+  display: block;
+  width: 100%;
+  height: 3px;
+  background: var(--line-strong);
+  transition: height var(--dur-short) var(--ease-step), background-color var(--dur-short) var(--ease-step);
+}
+.nticks i.on {
+  height: 10px;
+  background: var(--ink);
+}
+.nticks i.crit {
+  height: 11px;
+  background: var(--critical);
+}
+.nticks i.stale {
+  height: 6px;
+  background: transparent;
+  border: 1px solid var(--ink-disabled);
+}
+
+/* ── Auditor KPI cell (retained for Harness Auditor view) ── */
+.ov-cell {
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border-right: var(--stroke-hairline) solid var(--line);
+  min-width: 0;
+}
+.ov-cell:last-child {
+  border-right: 0;
+}
+.ov-cell--attn {
+  border-top: 2px solid var(--attention);
+}
+
+/* ── Dashboard Panel 01: Context Analysis & Integrated Budget Simulation ── */
+.chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.chart-inspect {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  min-height: 15px;
+}
+.chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  cursor: crosshair;
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.ctx-budget-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: var(--stroke-hairline) solid var(--line);
+}
+.ctx-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.ctx-budget-metric {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-left: var(--space-2);
+  border-left: var(--stroke-hairline) solid var(--line-strong);
+  min-width: 0;
+}
+
+/* ── Dashboard Diagnostic 01: Compact Preventive Rules Ledger Table ── */
+.ledger-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+.ledger-tr {
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-step);
+}
+.ledger-tr:hover,
+.ledger-tr:focus-visible {
+  outline: var(--stroke-hairline) solid var(--ink);
+  outline-offset: -1px;
+}
+.ledger-chev {
+  color: var(--ink-muted);
+  display: inline-block;
+  width: 10px;
+}
+.ledger-detail-row td {
+  background: var(--ground);
+  padding: var(--space-2) var(--space-3) var(--space-3) var(--space-4);
+  border-bottom: var(--stroke-hairline) solid var(--line-strong);
+}
+.ledger-personal-note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: var(--stroke-hairline) solid var(--attention);
+}
+
+/* ── Spec rows & compact tables ── */
+.spec {
+  display: flex;
+  flex-direction: column;
+}
+.spec__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 4px 0;
+  border-bottom: var(--stroke-hairline) solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+.spec__row:last-child {
+  border-bottom: 0;
+}
+.spec__k {
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 11px;
+  flex: none;
+  font-family: var(--font-mono);
+  line-height: 16px;
+  font-weight: 500;
+}
+.spec__v {
+  color: var(--ink);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.spec__v.attn-ink {
+  color: var(--attention);
+}
+
+.hud-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.hud-table th,
+.hud-table td {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: var(--stroke-hairline) solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.hud-table th {
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  border-bottom-color: var(--line-strong);
+  font-weight: 500;
+  font-family: var(--font-mono);
+  line-height: 16px;
+}
+.hud-table td.num,
+.hud-table th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ledger-ev {
+  display: grid;
+  grid-template-columns: minmax(130px, auto) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  padding-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.ledger-ev dt {
+  color: var(--ink-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  font-family: var(--font-mono);
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
+.ledger-ev dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+/* ── Compact Auditor Diagnostic View (Cycle 02: Breathing Room, Clear Priority, Adaptive Columns) ── */
+.aud-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+  padding: 4px 0 8px;
+}
+.aud-bar__controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.aud-scope-grp {
+  display: inline-flex;
+  align-items: center;
+}
+.aud-scope-grp .cn-btn {
+  border-color: var(--line-strong);
+  padding: var(--space-1) var(--space-3);
+}
+.aud-scope-grp .cn-btn + .cn-btn {
+  margin-left: -1px;
+}
+.aud-scope-grp .cn-btn--primary {
+  border-color: var(--ink);
+  z-index: 1;
+}
+.aud-act-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+}
+.aud-exports {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.aud-run-btn {
+  padding: var(--space-2) var(--space-3);
+  font-weight: 700;
+}
+.aud-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  border-top: var(--stroke-hairline) solid var(--line-strong);
+  border-bottom: var(--stroke-hairline) solid var(--line);
+}
+.aud-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  padding-top: 4px;
+}
+.aud-cols--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.aud-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.aud-col__title {
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.aud-col__split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: start;
+}
+.aud-fp-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.aud-fp-row {
+  display: grid;
+  grid-template-columns: 106px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: var(--stroke-hairline) solid var(--line-strong);
+  background: var(--ground);
+}
+.aud-fp-row--dim {
+  border-color: var(--line);
+}
+.aud-callout {
+  padding: var(--space-2) var(--space-3);
+  border: var(--stroke-hairline) solid var(--attention);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cat-bar-row {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+.cat-bar-track {
+  height: 8px;
+  border: var(--stroke-hairline) solid var(--line-strong);
+}
+.cat-bar-fill {
+  height: 100%;
+  background: var(--ink);
+  transition: width var(--dur-short) var(--ease-step);
+}
+
+/* Stepped Operational Audit Sweep (Only-One-Chat Progress) */
+.step-prog {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.step-prog i {
+  display: block;
+  width: 9px;
+  height: 11px;
+  border: var(--stroke-hairline) solid var(--line-strong);
+}
+.step-prog i.on {
+  animation: audit-sweep 960ms steps(1) infinite;
+}
+.step-prog i:nth-child(2) { animation-delay: 80ms; }
+.step-prog i:nth-child(3) { animation-delay: 160ms; }
+.step-prog i:nth-child(4) { animation-delay: 240ms; }
+.step-prog i:nth-child(5) { animation-delay: 320ms; }
+.step-prog i:nth-child(6) { animation-delay: 400ms; }
+.step-prog i:nth-child(7) { animation-delay: 480ms; }
+.step-prog i:nth-child(8) { animation-delay: 560ms; }
+.step-prog i:nth-child(9) { animation-delay: 640ms; }
+.step-prog i:nth-child(10) { animation-delay: 720ms; }
+@keyframes audit-sweep {
+  0%, 30% { background: var(--ink); border-color: var(--ink); }
+  31%, 100% { background: transparent; border-color: var(--line-strong); }
+}
+
+/* Generic utility layouts */
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.row-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.state-strip {
+  padding: var(--space-2) var(--space-3);
+  border: var(--stroke-hairline) solid var(--line-strong);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.state-strip--err {
+  border-color: var(--ink);
+}
+.diag-list {
+  margin: 0;
+  padding-left: 16px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--ink-muted);
+}
+
+/* ── Responsive breakpoints (< 840px dashboard stacking) ── */
+@container hud (max-width: 839px) {
+  .ctx-budget-grid,
+  .aud-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ov-cell {
+    border-bottom: var(--stroke-hairline) solid var(--line);
+  }
+  .aud-cols,
+  .aud-col__split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container hud (max-width: 520px) {
+  .ctx-budget-grid,
+  .aud-kpi-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ov-cell {
+    border-right: 0;
+  }
+}
+
+/* ── Accessibility: Reduced Motion ── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -100,6 +100,7 @@ export class UsageObservatory {
         new ProviderSessionMonitor('codex', {
           ...this.codexOpts,
           workspace: this.workspace,
+          selectionPolicy: 'activity_first',
           nowMs: this.nowMs,
         }),
       claude:
@@ -107,6 +108,7 @@ export class UsageObservatory {
         new ProviderSessionMonitor('claude', {
           ...this.claudeOpts,
           workspace: this.workspace,
+          selectionPolicy: 'activity_first',
           nowMs: this.nowMs,
         }),
     };

@@ -224,3 +224,221 @@ test('Claude monitor prioritizes runtime session + workspace, isolates subagents
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Activity-first Codex selection picks most recent observed activity across workspaces, ignores non-activity mtime touches, attributes subagent activity, resumes older sessions, and preserves account quota', async () => {
+  const root = tmpDir('sentra-codex-act-');
+  const now = Date.parse('2026-11-25T12:00:00Z');
+  try {
+    const day = path.join(root, 'sessions', '2026', '11', '25');
+    const wsSentra = 'F:\\Work\\Sentra';
+    const wsOther = 'F:\\Work\\OtherProject';
+
+    // Session in open VS Code workspace (Sentra) with OLDER event (11:50:00Z), even if file mtime is touched later!
+    const sentraPath = path.join(day, 'rollout-sentra.jsonl');
+    writeWithMtime(
+      sentraPath,
+      '{"timestamp":"2026-11-25T11:50:00Z","type":"session_meta","payload":{"id":"sess-sentra","session_id":"sess-sentra","cwd":"F:\\\\Work\\\\Sentra"}}\n' +
+      '{"timestamp":"2026-11-25T11:50:05Z","type":"token_usage_record","payload":{"session_id":"sess-sentra","response_id":"resp-s1","usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220}}}\n' +
+      '{"timestamp":"2026-11-25T11:50:06Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":35,"window_minutes":300,"resets_at":1795600000}}}}\n',
+      now - 1_000 // Touched 1s ago without any new agentic event!
+    );
+
+    // Session in DIFFERENT workspace with NEWER observed agentic event (11:59:30Z).
+    const otherPath = path.join(day, 'rollout-other.jsonl');
+    writeWithMtime(
+      otherPath,
+      '{"timestamp":"2026-11-25T11:58:00Z","type":"session_meta","payload":{"id":"sess-other","session_id":"sess-other","cwd":"F:\\\\Work\\\\OtherProject"}}\n' +
+      '{"timestamp":"2026-11-25T11:59:30Z","type":"token_usage_record","payload":{"session_id":"sess-other","response_id":"resp-o1","usage":{"input_tokens":400,"cached_input_tokens":100,"output_tokens":40,"total_tokens":440}}}\n',
+      now - 30_000
+    );
+
+    const monitor = new ProviderSessionMonitor('codex', {
+      codexHome: root,
+      workspace: wsSentra,
+      selectionPolicy: 'activity_first',
+      nowMs: () => now,
+    });
+
+    // 1. Cross-workspace most recent observed activity wins over touched older workspace session.
+    const r1 = await monitor.refresh();
+    assert.equal(r1.selection.sessionId, 'sess-other');
+    assert.equal(r1.selection.reason, 'activity_recent');
+    assert.equal(r1.selection.workspace, wsOther);
+    assert.equal(r1.selection.ambiguous, false);
+    assert.ok(monitor.currentState.inferences['codex:resp:resp-o1']);
+    assert.equal(monitor.currentState.inferences['codex:resp:resp-s1'], undefined);
+
+    // Auditor workspace_first policy on the SAME directory still prioritizes wsSentra!
+    const auditorSel = await selectCodexSession({
+      codexHome: root,
+      workspace: wsSentra,
+      selectionPolicy: 'workspace_first',
+      nowMs: now,
+    });
+    assert.equal(auditorSel.sessionId, 'sess-sentra');
+    assert.equal(auditorSel.reason, 'runtime_workspace');
+
+    // 2. Subagent of `sess-sentra` gets newer activity (11:59:50Z) -> switches to parent `sess-sentra`, NEVER promotes subagent!
+    writeWithMtime(
+      path.join(day, 'rollout-sub-sentra.jsonl'),
+      '{"timestamp":"2026-11-25T11:59:45Z","type":"session_meta","payload":{"id":"sub-sentra","session_id":"sess-sentra","parent_thread_id":"sess-sentra","agent_role":"worker","cwd":"F:\\\\Work\\\\Sentra"}}\n' +
+      '{"timestamp":"2026-11-25T11:59:50Z","type":"token_usage_record","payload":{"session_id":"sess-sentra","thread_id":"sub-sentra","response_id":"resp-sub-s","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":15,"total_tokens":135}}}\n',
+      now - 10_000
+    );
+
+    const r2 = await monitor.refresh();
+    assert.equal(r2.switched, true);
+    assert.equal(r2.selection.sessionId, 'sess-sentra');
+    assert.equal(r2.selection.reason, 'activity_recent');
+    assert.equal(monitor.currentState.sessions['codex:sess-other'], undefined);
+    assert.equal(monitor.currentState.inferences['codex:resp:resp-o1'], undefined);
+    assert.ok(monitor.currentState.inferences['codex:resp:resp-sub-s']);
+    assert.ok(monitor.currentState.latestQuotaByCategory['codex:codex']);
+
+    // 3. Resume `sess-other` with a brand-new event (12:00:05Z) -> switches back cleanly and preserves account quota!
+    fs.appendFileSync(
+      otherPath,
+      '{"timestamp":"2026-11-25T12:00:05Z","type":"token_usage_record","payload":{"session_id":"sess-other","response_id":"resp-o2","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":50,"total_tokens":550}}}\n'
+    );
+    const r3 = await monitor.refresh();
+    assert.equal(r3.switched, true);
+    assert.equal(r3.selection.sessionId, 'sess-other');
+    assert.equal(monitor.currentState.sessions['codex:sess-sentra'], undefined);
+    assert.ok(monitor.currentState.inferences['codex:resp:resp-o2']);
+    assert.ok(monitor.currentState.latestQuotaByCategory['codex:codex']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Activity-first Claude selection ignores idle runtime PID in open workspace, ignores non-activity metadata lines, attributes subagent activity, and handles missing/tied timestamps deterministically', async () => {
+  const home = tmpDir('sentra-claude-act-');
+  const configDir = path.join(home, '.claude');
+  const claudeJson = path.join(home, '.claude.json');
+  const now = Date.parse('2026-11-25T12:00:00Z');
+  try {
+    const projA = path.join(configDir, 'projects', 'F--Work-Sentra');
+    const projB = path.join(configDir, 'projects', 'F--Work-Other');
+    const sessDir = path.join(configDir, 'sessions');
+
+    // Session in open workspace has a LIVE but IDLE runtime process and an appended non-activity `file-history-snapshot` line.
+    writeWithMtime(
+      path.join(projA, 'c-idle-ws.jsonl'),
+      '{"type":"assistant","sessionId":"c-idle-ws","uuid":"a1","cwd":"F:\\\\Work\\\\Sentra","timestamp":"2026-11-25T10:00:00Z","message":{"id":"m-idle","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":20},"content":[]}}\n' +
+      '{"type":"file-history-snapshot","sessionId":"c-idle-ws","timestamp":"2026-11-25T11:59:59Z","snapshot":{}}\n',
+      now - 500 // mtime is newest, but NO new agentic activity!
+    );
+    writeWithMtime(
+      path.join(sessDir, `${process.pid}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: 'c-idle-ws', cwd: 'F:\\Work\\Sentra', status: 'idle', updatedAt: now - 1_000 }),
+      now - 1_000
+    );
+
+    // Session in ANOTHER workspace has genuinely newer observed assistant activity (11:59:00Z).
+    writeWithMtime(
+      path.join(projB, 'c-active-other.jsonl'),
+      '{"type":"assistant","sessionId":"c-active-other","uuid":"a2","cwd":"F:\\\\Work\\\\Other","timestamp":"2026-11-25T11:59:00Z","message":{"id":"m-other","model":"claude-sonnet-4-6","usage":{"input_tokens":300,"output_tokens":50},"content":[]}}\n',
+      now - 60_000
+    );
+    writeWithMtime(
+      claudeJson,
+      JSON.stringify({
+        cachedUsageUtilization: {
+          fetchedAtMs: now - 5_000,
+          utilization: { five_hour: { utilization: 18, resets_at: '2026-11-25T16:00:00Z' } },
+        },
+      }),
+      now - 5_000
+    );
+
+    // Activity-first selects `c-active-other` despite idle PID + newer mtime on `c-idle-ws`.
+    const selAct = await selectClaudeSession({
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Sentra',
+      selectionPolicy: 'activity_first',
+      nowMs: now,
+    });
+    assert.equal(selAct.sessionId, 'c-active-other');
+    assert.equal(selAct.reason, 'activity_recent');
+    assert.equal(selAct.workspace, 'F:\\Work\\Other');
+    assert.equal(selAct.ambiguous, false);
+
+    // Auditor workspace_first still selects `c-idle-ws` (runtime_workspace).
+    const selAud = await selectClaudeSession({
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Sentra',
+      selectionPolicy: 'workspace_first',
+      nowMs: now,
+    });
+    assert.equal(selAud.sessionId, 'c-idle-ws');
+    assert.equal(selAud.reason, 'runtime_workspace');
+
+    // Subagent under `c-idle-ws` produces activity at 11:59:50Z -> attributes to parent `c-idle-ws` without promoting subagent!
+    writeWithMtime(
+      path.join(projA, 'c-idle-ws', 'subagents', 'agent-sub1.jsonl'),
+      '{"type":"assistant","sessionId":"c-idle-ws","uuid":"sa1","cwd":"F:\\\\Work\\\\Sentra","timestamp":"2026-11-25T11:59:50Z","message":{"id":"m-sub1","model":"claude-haiku-4-5","usage":{"input_tokens":40,"output_tokens":10},"content":[]}}\n',
+      now - 10_000
+    );
+    const selSub = await selectClaudeSession({
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Other',
+      selectionPolicy: 'activity_first',
+      nowMs: now,
+    });
+    assert.equal(selSub.sessionId, 'c-idle-ws');
+    assert.equal(selSub.reason, 'activity_recent');
+
+    // Concurrent activity within 5 s -> explicitly flagged ambiguous.
+    writeWithMtime(
+      path.join(projB, 'c-active-other.jsonl'),
+      '{"type":"assistant","sessionId":"c-active-other","uuid":"a3","cwd":"F:\\\\Work\\\\Other","timestamp":"2026-11-25T11:59:52Z","message":{"id":"m-other2","model":"claude-sonnet-4-6","usage":{"input_tokens":350,"output_tokens":55},"content":[]}}\n',
+      now - 8_000
+    );
+    const selAmb = await selectClaudeSession({
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Sentra',
+      selectionPolicy: 'activity_first',
+      nowMs: now,
+    });
+    assert.equal(selAmb.sessionId, 'c-active-other');
+    assert.equal(selAmb.ambiguous, true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Activity-first falls back explicitly to mtime_fallback when timestamps are missing', async () => {
+  const root = tmpDir('sentra-codex-notime-');
+  const now = Date.parse('2026-11-25T12:00:00Z');
+  try {
+    const day = path.join(root, 'sessions', '2026', '11', '25');
+    writeWithMtime(
+      path.join(day, 'rollout-a.jsonl'),
+      '{"type":"session_meta","payload":{"id":"sess-a","session_id":"sess-a","cwd":"F:\\\\A"}}\n' +
+      '{"type":"token_usage_record","payload":{"session_id":"sess-a","response_id":"r1","usage":{"input_tokens":10,"output_tokens":5}}}\n',
+      now - 20_000
+    );
+    writeWithMtime(
+      path.join(day, 'rollout-b.jsonl'),
+      '{"type":"session_meta","payload":{"id":"sess-b","session_id":"sess-b","cwd":"F:\\\\B"}}\n' +
+      '{"type":"token_usage_record","payload":{"session_id":"sess-b","response_id":"r2","usage":{"input_tokens":10,"output_tokens":5}}}\n',
+      now - 5_000
+    );
+
+    const sel = await selectCodexSession({
+      codexHome: root,
+      workspace: 'F:\\A',
+      selectionPolicy: 'activity_first',
+      nowMs: now,
+    });
+    assert.equal(sel.sessionId, 'sess-b');
+    assert.equal(sel.reason, 'mtime_fallback');
+    assert.equal(sel.candidates[0]?.recencySource, 'mtime_fallback');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

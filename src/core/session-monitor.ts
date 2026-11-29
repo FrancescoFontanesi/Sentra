@@ -32,17 +32,24 @@ import { parseCodexRolloutRecord, type CodexParseContext } from '../providers/co
 import { createEmptyState, type SentraState } from './model.js';
 import { reconcileObservations, type ReconcileSummary } from './reconcile.js';
 
+export type SelectionPolicy = 'activity_first' | 'workspace_first';
+
 export type SelectionReason =
+  | 'activity_recent'
+  | 'mtime_fallback'
   | 'runtime_workspace'
   | 'runtime_active'
   | 'workspace_recent'
   | 'most_recent'
   | 'none';
 
+export type RecencySource = 'observed_event' | 'runtime_active' | 'mtime_fallback';
+
 export interface SessionCandidate {
   sessionId: string;
   workspace?: string;
   updatedAtMs: number;
+  recencySource?: RecencySource;
   sourcePath: string;
 }
 
@@ -81,9 +88,22 @@ export interface CodexHeaderCacheEntry {
   meta?: CodexHeaderMeta;
 }
 
+export interface TailActivityCacheEntry {
+  mtimeMs: number;
+  size: number;
+  ino: bigint;
+  lastActivityAtMs?: number;
+  cwd?: string;
+}
+
 const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+const CONCURRENT_ACTIVITY_AMBIGUITY_MS = 5 * 1000;
 const CODEX_HEADER_PEEK_LIMIT = 40;
+const CODEX_TAIL_PEEK_LIMIT = 16;
 const CLAUDE_WORKSPACE_PEEK_LIMIT = 15;
+const CLAUDE_TAIL_PEEK_LIMIT = 16;
+const CLAUDE_SUBAGENT_PEEK_LIMIT = 12;
+const TAIL_PEEK_BYTES = 32 * 1024;
 const MAX_RECENT_QUOTA_SNAPSHOTS = 1000;
 
 function isProcessAlive(pid: number): boolean {
@@ -211,23 +231,189 @@ async function statMtime(filePath: string): Promise<number> {
   return (await statMeta(filePath)).mtimeMs;
 }
 
+function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.length > 0) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
+const CODEX_ACTIVITY_EVENT_TYPES = new Set([
+  'user_message',
+  'agent_message',
+  'task_started',
+  'task_complete',
+  'turn_aborted',
+  'token_count',
+  'agent_reasoning',
+  'context_compacted',
+]);
+
+function extractCodexActivityTs(obj: JsonObject): number | undefined {
+  const type = asStr(obj.type);
+  if (!type || type === 'session_meta') return undefined;
+  const payload = asObj(obj.payload);
+  if (type === 'token_usage_record' || type === 'response_item' || type === 'turn_context') {
+    return parseTimestampMs(obj.timestamp) ?? parseTimestampMs(payload?.timestamp);
+  }
+  if (type === 'event_msg') {
+    const sub = asStr(payload?.type);
+    if (sub && CODEX_ACTIVITY_EVENT_TYPES.has(sub)) {
+      return parseTimestampMs(obj.timestamp) ?? parseTimestampMs(payload?.timestamp);
+    }
+  }
+  return undefined;
+}
+
+function extractClaudeActivityTs(obj: JsonObject): { ts?: number; cwd?: string } {
+  const cwd = asStr(obj.cwd);
+  const type = asStr(obj.type);
+  if (!type) return { cwd };
+  if (type === 'assistant') {
+    const msg = asObj(obj.message);
+    if (asStr(msg?.model) === '<synthetic>') return { cwd };
+    return { ts: parseTimestampMs(obj.timestamp) ?? parseTimestampMs(msg?.timestamp), cwd };
+  }
+  if (type === 'user') {
+    if (obj.isMeta === true) return { cwd };
+    return { ts: parseTimestampMs(obj.timestamp), cwd };
+  }
+  if (type === 'progress' || type === 'tool_result') {
+    return { ts: parseTimestampMs(obj.timestamp), cwd };
+  }
+  return { cwd };
+}
+
+/**
+ * Reads only the trailing slice (<= 32 KB) of an uncompressed JSONL file to locate the latest
+ * verifiable user/agentic activity timestamp without parsing the full file.
+ */
+async function peekLastActivityFromTail(
+  filePath: string,
+  size: number,
+  provider: ProviderId
+): Promise<{ lastActivityAtMs?: number; cwd?: string }> {
+  if (filePath.endsWith('.zst') || size <= 0) return {};
+  const start = Math.max(0, size - TAIL_PEEK_BYTES);
+  const len = size - start;
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, start);
+    if (bytesRead <= 0) return {};
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    if (start > 0) {
+      const firstNl = text.indexOf('\n');
+      if (firstNl !== -1) text = text.slice(firstNl + 1);
+    }
+    const lines = text.split(/\r?\n/);
+    let lastActivityAtMs: number | undefined;
+    let cwd: string | undefined;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line) continue;
+      let obj: JsonObject | undefined;
+      try {
+        obj = asObj(JSON.parse(line));
+      } catch {
+        continue;
+      }
+      if (!obj) continue;
+      if (provider === 'codex') {
+        const ts = extractCodexActivityTs(obj);
+        if (ts !== undefined) {
+          lastActivityAtMs = ts;
+          break;
+        }
+      } else {
+        const res = extractClaudeActivityTs(obj);
+        if (!cwd && res.cwd) cwd = res.cwd;
+        if (lastActivityAtMs === undefined && res.ts !== undefined) {
+          lastActivityAtMs = res.ts;
+        }
+        if (lastActivityAtMs !== undefined && cwd) break;
+      }
+    }
+    return { lastActivityAtMs, cwd };
+  } catch {
+    return {};
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function getCachedTailActivity(
+  filePath: string,
+  st: { mtimeMs: number; size: number; ino: bigint },
+  provider: ProviderId,
+  cache?: Map<string, TailActivityCacheEntry>
+): Promise<{ lastActivityAtMs?: number; cwd?: string }> {
+  const cached = cache?.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+    return { lastActivityAtMs: cached.lastActivityAtMs, cwd: cached.cwd };
+  }
+  const res = await peekLastActivityFromTail(filePath, st.size, provider);
+  cache?.set(filePath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    ino: st.ino,
+    lastActivityAtMs: res.lastActivityAtMs,
+    cwd: res.cwd,
+  });
+  return res;
+}
+
+function isRuntimeStatusActive(status?: string): boolean {
+  const norm = status?.toLowerCase();
+  return norm === 'running' || norm === 'busy' || norm === 'active' || norm === 'streaming';
+}
+
+function isActivityFirstAmbiguous(
+  pool: ReadonlyArray<{ updatedAtMs: number; recencySource: RecencySource }>,
+  nowMs: number
+): boolean {
+  if (pool.length < 2) return false;
+  const a = pool[0]!;
+  const b = pool[1]!;
+  if (a.recencySource !== b.recencySource) return false;
+  if (a.updatedAtMs === b.updatedAtMs) return true;
+  // Two distinct sessions producing observed events within 5 s of each other while active.
+  return (
+    a.recencySource === 'observed_event' &&
+    nowMs - a.updatedAtMs <= ACTIVE_WINDOW_MS &&
+    a.updatedAtMs - b.updatedAtMs <= CONCURRENT_ACTIVITY_AMBIGUITY_MS
+  );
+}
+
 /**
  * Selects the current Codex session without scanning the full history:
- * prioritizes active uncompressed rollouts + workspace match, never choosing a subagent as primary target.
+ * - `workspace_first` (default, used by Harness Auditor): prioritizes active rollouts + workspace match.
+ * - `activity_first` (used by Usage Observatory): prioritizes the primary session with the most recent
+ *   observed user/agentic event timestamp (including attributed subagent activity), independent of workspace.
+ * Never promotes a subagent to primary target.
  */
 export async function selectCodexSession(
   options: CodexDiscoveryOptions & {
     workspace?: string;
     nowMs?: number;
+    selectionPolicy?: SelectionPolicy;
     headerCache?: Map<string, CodexHeaderCacheEntry>;
+    tailCache?: Map<string, TailActivityCacheEntry>;
   } = {}
 ): Promise<SessionSelection> {
   const nowMs = options.nowMs ?? Date.now();
+  const policy: SelectionPolicy = options.selectionPolicy ?? 'workspace_first';
   const discovered = (await discoverCodexSources({ ...options, mode: 'incremental' })).filter(
     (s) => s.kind === 'rollout'
   );
   if (discovered.length === 0) {
     options.headerCache?.clear();
+    options.tailCache?.clear();
     return { provider: 'codex', reason: 'none', ambiguous: false, candidates: [], sources: [] };
   }
 
@@ -239,16 +425,28 @@ export async function selectCodexSession(
   );
   ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  // Prune header cache entries for removed rollouts so memory stays bounded.
+  // Prune header/tail cache entries for removed rollouts so memory stays bounded.
+  const livePaths = new Set(discovered.map((s) => s.path));
   if (options.headerCache) {
-    const livePaths = new Set(discovered.map((s) => s.path));
     for (const k of options.headerCache.keys()) {
       if (!livePaths.has(k)) options.headerCache.delete(k);
     }
   }
+  if (options.tailCache) {
+    for (const k of options.tailCache.keys()) {
+      if (!livePaths.has(k)) options.tailCache.delete(k);
+    }
+  }
 
   // Peek headers only for the most recent rollouts (reusing cached metadata when unchanged).
-  const inspected: Array<{ s: DiscoveredSource; mtimeMs: number; meta?: CodexHeaderMeta }> = [];
+  const inspected: Array<{
+    s: DiscoveredSource;
+    mtimeMs: number;
+    size: number;
+    ino: bigint;
+    meta?: CodexHeaderMeta;
+    lastActivityAtMs?: number;
+  }> = [];
   for (const item of ranked.slice(0, CODEX_HEADER_PEEK_LIMIT)) {
     const cached = options.headerCache?.get(item.s.path);
     let meta: CodexHeaderMeta | undefined;
@@ -258,21 +456,96 @@ export async function selectCodexSession(
       meta = parseCodexHeader(await peekFirstJsonlLine(item.s.path));
       options.headerCache?.set(item.s.path, { mtimeMs: item.mtimeMs, size: item.size, ino: item.ino, meta });
     }
-    inspected.push({ s: item.s, mtimeMs: item.mtimeMs, meta });
+    inspected.push({ s: item.s, mtimeMs: item.mtimeMs, size: item.size, ino: item.ino, meta });
   }
 
-  const primaryBySession = new Map<string, SessionCandidate & { active: boolean; workspaceMatch: boolean }>();
+  if (policy === 'activity_first') {
+    // Peek trailing event timestamps only for the top candidate rollouts (O(1) per changed file, 0 I/O when unchanged).
+    await Promise.all(
+      inspected.slice(0, CODEX_TAIL_PEEK_LIMIT).map(async (item) => {
+        const tail = await getCachedTailActivity(item.s.path, item, 'codex', options.tailCache);
+        item.lastActivityAtMs = tail.lastActivityAtMs;
+      })
+    );
+  }
+
+  // Attribute subagent activity to its verifiable parent session (never promoting subagent to primary).
+  const subagentActivityByParent = new Map<string, { eventTs?: number; mtimeMs: number }>();
+  for (const item of inspected) {
+    if (!item.meta?.isSubagent) continue;
+    const parentId =
+      item.meta.parentThreadId ??
+      (item.meta.sessionId && item.meta.sessionId !== item.meta.threadId ? item.meta.sessionId : undefined);
+    if (!parentId) continue;
+    const prev = subagentActivityByParent.get(parentId);
+    const bestEvent =
+      item.lastActivityAtMs !== undefined
+        ? Math.max(item.lastActivityAtMs, prev?.eventTs ?? -Infinity)
+        : prev?.eventTs;
+    const bestMtime = Math.max(item.mtimeMs, prev?.mtimeMs ?? 0);
+    subagentActivityByParent.set(parentId, { eventTs: bestEvent, mtimeMs: bestMtime });
+  }
+
+  // If a recent subagent's parent rollout fell outside the top peek slice, promote it by filename match.
+  if (policy === 'activity_first' && subagentActivityByParent.size > 0) {
+    const inspectedPaths = new Set(inspected.map((i) => i.s.path));
+    for (const parentId of subagentActivityByParent.keys()) {
+      const hasPrimary = inspected.some((i) => i.meta && !i.meta.isSubagent && i.meta.sessionId === parentId);
+      if (hasPrimary) continue;
+      for (const item of ranked.slice(CODEX_HEADER_PEEK_LIMIT)) {
+        if (inspectedPaths.has(item.s.path) || !path.basename(item.s.path).includes(parentId)) continue;
+        const meta = parseCodexHeader(await peekFirstJsonlLine(item.s.path));
+        if (meta && !meta.isSubagent && meta.sessionId === parentId) {
+          const tail = await getCachedTailActivity(item.s.path, item, 'codex', options.tailCache);
+          inspected.push({ ...item, meta, lastActivityAtMs: tail.lastActivityAtMs });
+          inspectedPaths.add(item.s.path);
+          break;
+        }
+      }
+    }
+  }
+
+  const primaryBySession = new Map<
+    string,
+    SessionCandidate & { active: boolean; workspaceMatch: boolean; recencySource: RecencySource }
+  >();
   for (const item of inspected) {
     if (!item.meta?.sessionId || item.meta.isSubagent) continue;
     const sid = item.meta.sessionId;
     const isActive = !item.s.compressed && nowMs - item.mtimeMs <= ACTIVE_WINDOW_MS;
     const wsMatch = sameWorkspace(item.meta.cwd, options.workspace);
     const prev = primaryBySession.get(sid);
-    if (!prev || item.mtimeMs > prev.updatedAtMs) {
+
+    if (policy === 'activity_first') {
+      const subAct = subagentActivityByParent.get(sid);
+      const candEventTs =
+        item.lastActivityAtMs !== undefined && subAct?.eventTs !== undefined
+          ? Math.max(item.lastActivityAtMs, subAct.eventTs)
+          : (item.lastActivityAtMs ?? subAct?.eventTs);
+      const candSource: RecencySource = candEventTs !== undefined ? 'observed_event' : 'mtime_fallback';
+      const candTs = candEventTs ?? Math.max(item.mtimeMs, subAct?.mtimeMs ?? 0);
+
+      const better =
+        !prev ||
+        (candSource === 'observed_event' && prev.recencySource !== 'observed_event') ||
+        (candSource === prev.recencySource && candTs > prev.updatedAtMs);
+      if (better) {
+        primaryBySession.set(sid, {
+          sessionId: sid,
+          workspace: item.meta.cwd ?? prev?.workspace,
+          updatedAtMs: candTs,
+          recencySource: candSource,
+          sourcePath: item.s.path,
+          active: isActive || Boolean(prev?.active),
+          workspaceMatch: wsMatch || Boolean(prev?.workspaceMatch),
+        });
+      }
+    } else if (!prev || item.mtimeMs > prev.updatedAtMs) {
       primaryBySession.set(sid, {
         sessionId: sid,
         workspace: item.meta.cwd ?? prev?.workspace,
         updatedAtMs: item.mtimeMs,
+        recencySource: 'mtime_fallback',
         sourcePath: item.s.path,
         active: isActive || Boolean(prev?.active),
         workspaceMatch: wsMatch || Boolean(prev?.workspaceMatch),
@@ -280,23 +553,49 @@ export async function selectCodexSession(
     }
   }
 
-  const allPrimary = [...primaryBySession.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const allPrimary = [...primaryBySession.values()];
   if (allPrimary.length === 0) {
     return { provider: 'codex', reason: 'none', ambiguous: false, candidates: [], sources: [] };
   }
 
-  const tiers: Array<[SelectionReason, typeof allPrimary]> = [
-    ['runtime_workspace', allPrimary.filter((c) => c.active && c.workspaceMatch)],
-    ['runtime_active', allPrimary.filter((c) => c.active)],
-    ['workspace_recent', allPrimary.filter((c) => c.workspaceMatch)],
-    ['most_recent', allPrimary],
-  ];
-  const [reason, pool] = tiers.find(([, list]) => list.length > 0)!;
+  let reason: SelectionReason;
+  let pool: typeof allPrimary;
+  let ambiguous: boolean;
+
+  if (policy === 'activity_first') {
+    allPrimary.sort((a, b) => {
+      if (a.recencySource !== b.recencySource) {
+        return a.recencySource === 'observed_event' ? -1 : 1;
+      }
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      if (a.workspaceMatch !== b.workspaceMatch) return a.workspaceMatch ? -1 : 1;
+      return a.sessionId.localeCompare(b.sessionId);
+    });
+    const observedPool = allPrimary.filter((c) => c.recencySource === 'observed_event');
+    if (observedPool.length > 0) {
+      reason = 'activity_recent';
+      pool = observedPool;
+    } else {
+      reason = 'mtime_fallback';
+      pool = allPrimary;
+    }
+    ambiguous = isActivityFirstAmbiguous(pool, nowMs);
+  } else {
+    allPrimary.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.sessionId.localeCompare(b.sessionId));
+    const tiers: Array<[SelectionReason, typeof allPrimary]> = [
+      ['runtime_workspace', allPrimary.filter((c) => c.active && c.workspaceMatch)],
+      ['runtime_active', allPrimary.filter((c) => c.active)],
+      ['workspace_recent', allPrimary.filter((c) => c.workspaceMatch)],
+      ['most_recent', allPrimary],
+    ];
+    [reason, pool] = tiers.find(([, list]) => list.length > 0)!;
+    ambiguous =
+      reason === 'runtime_workspace' || reason === 'runtime_active'
+        ? pool.length > 1
+        : pool.length > 1 && pool[0]!.updatedAtMs === pool[1]!.updatedAtMs;
+  }
+
   const chosen = pool[0]!;
-  const ambiguous =
-    reason === 'runtime_workspace' || reason === 'runtime_active'
-      ? pool.length > 1
-      : pool.length > 1 && pool[0]!.updatedAtMs === pool[1]!.updatedAtMs;
 
   // Gather ONLY segments & subagents belonging to `chosen.sessionId`.
   const chosenSources: DiscoveredSource[] = [];
@@ -348,8 +647,12 @@ export async function selectCodexSession(
     reason,
     workspace: chosen.workspace,
     ambiguous,
-    candidates: pool.map(({ sessionId, workspace, updatedAtMs, sourcePath }) => ({
-      sessionId, workspace, updatedAtMs, sourcePath,
+    candidates: pool.slice(0, 10).map(({ sessionId, workspace, updatedAtMs, recencySource, sourcePath }) => ({
+      sessionId,
+      workspace,
+      updatedAtMs,
+      recencySource,
+      sourcePath,
     })),
     sources: chosenSources,
   };
@@ -357,15 +660,26 @@ export async function selectCodexSession(
 
 /**
  * Selects the current Claude Code session:
- * prioritizes live `sessions/<pid>.json` runtime evidence + workspace match, falling back to the
- * most recently updated main transcript (never selecting a subagent as primary target).
+ * - `workspace_first` (default, used by Harness Auditor): prioritizes live `sessions/<pid>.json` + workspace match.
+ * - `activity_first` (used by Usage Observatory): prioritizes the primary session with the most recent
+ *   observed user/agentic event timestamp (including attributed subagent transcripts), independent of workspace
+ *   and without letting an idle runtime process override newer transcript activity.
  */
 export async function selectClaudeSession(
-  options: ClaudeDiscoveryOptions & { workspace?: string; checkPidLiveness?: boolean } = {}
+  options: ClaudeDiscoveryOptions & {
+    workspace?: string;
+    nowMs?: number;
+    checkPidLiveness?: boolean;
+    selectionPolicy?: SelectionPolicy;
+    tailCache?: Map<string, TailActivityCacheEntry>;
+  } = {}
 ): Promise<SessionSelection> {
+  const nowMs = options.nowMs ?? Date.now();
+  const policy: SelectionPolicy = options.selectionPolicy ?? 'workspace_first';
   const discovered = await discoverClaudeSources(options);
   const mainTranscripts = discovered.filter((s) => s.kind === 'transcript');
   if (mainTranscripts.length === 0) {
+    options.tailCache?.clear();
     // Provider-scoped cached quota remains observable even before any Claude session transcript exists.
     return {
       provider: 'claude',
@@ -376,19 +690,33 @@ export async function selectClaudeSession(
     };
   }
 
-  const transcriptById = new Map<string, { s: DiscoveredSource; mtimeMs: number }>();
+  const transcriptById = new Map<string, { s: DiscoveredSource; mtimeMs: number; size: number; ino: bigint }>();
   const rankedTranscripts = await Promise.all(
     mainTranscripts.map(async (s) => {
-      const mtimeMs = await statMtime(s.path);
+      const st = await statMeta(s.path);
       const id = path.basename(s.path, '.jsonl');
-      transcriptById.set(id, { s, mtimeMs });
-      return { id, s, mtimeMs };
+      transcriptById.set(id, { s, ...st });
+      return { id, s, ...st };
     })
   );
   rankedTranscripts.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+  // Prune tail cache entries for deleted files.
+  if (options.tailCache) {
+    const livePaths = new Set(discovered.map((s) => s.path));
+    for (const k of options.tailCache.keys()) {
+      if (!livePaths.has(k)) options.tailCache.delete(k);
+    }
+  }
+
   // 1. Inspect runtime `sessions/<pid>.json` files.
-  const activeRuntime: Array<SessionCandidate & { workspaceMatch: boolean }> = [];
+  const activeRuntime: Array<
+    SessionCandidate & { workspaceMatch: boolean; runtimeStatus?: string; runtimeUpdatedAtMs: number }
+  > = [];
+  const runtimeBySession = new Map<
+    string,
+    { cwd?: string; status?: string; updatedAtMs: number }
+  >();
   const runtimePathsBySession = new Map<string, Set<string>>();
   const checkPid = options.checkPidLiveness ?? true;
   for (const rs of discovered.filter((s) => s.kind === 'runtime_session')) {
@@ -405,12 +733,19 @@ export async function selectClaudeSession(
       }
       pathSet.add(rs.path);
       const cwd = asStr(data?.cwd);
+      const status = asStr(data?.status);
       const updated = asNum(data?.updatedAt) ?? asNum(data?.statusUpdatedAt) ?? (await statMtime(rs.path));
+      const prevRt = runtimeBySession.get(sid);
+      if (!prevRt || updated >= prevRt.updatedAtMs) {
+        runtimeBySession.set(sid, { cwd: cwd ?? prevRt?.cwd, status: status ?? prevRt?.status, updatedAtMs: updated });
+      }
       const t = transcriptById.get(sid);
       activeRuntime.push({
         sessionId: sid,
         workspace: cwd,
         updatedAtMs: Math.max(updated, t?.mtimeMs ?? 0),
+        runtimeUpdatedAtMs: updated,
+        runtimeStatus: status,
         sourcePath: t?.s.path ?? rs.path,
         workspaceMatch: sameWorkspace(cwd, options.workspace),
       });
@@ -422,40 +757,155 @@ export async function selectClaudeSession(
 
   let reason: SelectionReason = 'most_recent';
   let pool: SessionCandidate[] = [];
+  let ambiguous = false;
 
-  const rtWs = activeRuntime.filter((c) => c.workspaceMatch);
-  if (rtWs.length > 0) {
-    reason = 'runtime_workspace';
-    pool = rtWs;
-  } else if (activeRuntime.length > 0) {
-    reason = 'runtime_active';
-    pool = activeRuntime;
-  } else if (options.workspace) {
-    const wsMatches: SessionCandidate[] = [];
-    for (const t of rankedTranscripts.slice(0, CLAUDE_WORKSPACE_PEEK_LIMIT)) {
-      const cwd = await peekClaudeCwd(t.s.path);
-      if (sameWorkspace(cwd, options.workspace)) {
-        wsMatches.push({ sessionId: t.id, workspace: cwd, updatedAtMs: t.mtimeMs, sourcePath: t.s.path });
+  if (policy === 'activity_first') {
+    // Attribute recent subagent transcript activity back to its parent main transcript.
+    const subagentTranscripts = discovered.filter((s) => s.kind === 'subagent_transcript');
+    const subActivityByParent = new Map<string, { eventTs?: number; mtimeMs: number }>();
+    if (subagentTranscripts.length > 0) {
+      const rankedSubs = await Promise.all(
+        subagentTranscripts.map(async (s) => {
+          const st = await statMeta(s.path);
+          // Path pattern: .../<parentSessionId>/subagents/agent-<id>.jsonl
+          const subDir = path.dirname(s.path);
+          const parentId = path.basename(path.dirname(subDir));
+          return { s, parentId, ...st };
+        })
+      );
+      rankedSubs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      await Promise.all(
+        rankedSubs.slice(0, CLAUDE_SUBAGENT_PEEK_LIMIT).map(async (sub) => {
+          if (!transcriptById.has(sub.parentId)) return;
+          const tail = await getCachedTailActivity(sub.s.path, sub, 'claude', options.tailCache);
+          const prev = subActivityByParent.get(sub.parentId);
+          const bestEvent =
+            tail.lastActivityAtMs !== undefined
+              ? Math.max(tail.lastActivityAtMs, prev?.eventTs ?? -Infinity)
+              : prev?.eventTs;
+          subActivityByParent.set(sub.parentId, {
+            eventTs: bestEvent,
+            mtimeMs: Math.max(sub.mtimeMs, prev?.mtimeMs ?? 0),
+          });
+        })
+      );
+    }
+
+    // Build bounded candidate set: top transcripts by mtime + any parent with recent subagent activity + live runtime transcripts.
+    const candidateIds = new Set<string>();
+    for (const t of rankedTranscripts.slice(0, CLAUDE_TAIL_PEEK_LIMIT)) candidateIds.add(t.id);
+    for (const parentId of subActivityByParent.keys()) {
+      if (transcriptById.has(parentId)) candidateIds.add(parentId);
+    }
+    for (const sid of runtimeBySession.keys()) {
+      if (transcriptById.has(sid)) candidateIds.add(sid);
+    }
+
+    const evaluated = await Promise.all(
+      [...candidateIds].map(async (id) => {
+        const t = transcriptById.get(id)!;
+        const tail = await getCachedTailActivity(t.s.path, t, 'claude', options.tailCache);
+        const subAct = subActivityByParent.get(id);
+        const rt = runtimeBySession.get(id);
+        const cwd = rt?.cwd ?? tail.cwd ?? (await peekClaudeCwd(t.s.path));
+        const observedEventTs =
+          tail.lastActivityAtMs !== undefined && subAct?.eventTs !== undefined
+            ? Math.max(tail.lastActivityAtMs, subAct.eventTs)
+            : (tail.lastActivityAtMs ?? subAct?.eventTs);
+
+        let recencySource: RecencySource;
+        let updatedAtMs: number;
+        if (observedEventTs !== undefined) {
+          recencySource = 'observed_event';
+          updatedAtMs = observedEventTs;
+        } else if (rt && isRuntimeStatusActive(rt.status)) {
+          // Brand-new actively running runtime session before its first transcript event is flushed.
+          recencySource = 'runtime_active';
+          updatedAtMs = rt.updatedAtMs;
+        } else {
+          recencySource = 'mtime_fallback';
+          updatedAtMs = Math.max(t.mtimeMs, subAct?.mtimeMs ?? 0);
+        }
+
+        return {
+          sessionId: id,
+          workspace: cwd,
+          updatedAtMs,
+          recencySource,
+          sourcePath: t.s.path,
+          workspaceMatch: sameWorkspace(cwd, options.workspace),
+        };
+      })
+    );
+
+    const sourceRank = (r: RecencySource) => (r === 'observed_event' ? 0 : r === 'runtime_active' ? 1 : 2);
+    evaluated.sort((a, b) => {
+      const sr = sourceRank(a.recencySource) - sourceRank(b.recencySource);
+      if (sr !== 0) return sr;
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      if (a.workspaceMatch !== b.workspaceMatch) return a.workspaceMatch ? -1 : 1;
+      return a.sessionId.localeCompare(b.sessionId);
+    });
+
+    const observedPool = evaluated.filter((c) => c.recencySource === 'observed_event');
+    const rtActivePool = evaluated.filter((c) => c.recencySource === 'runtime_active');
+    let chosenPool: typeof evaluated;
+    if (observedPool.length > 0) {
+      reason = 'activity_recent';
+      chosenPool = observedPool;
+    } else if (rtActivePool.length > 0) {
+      reason = 'runtime_active';
+      chosenPool = rtActivePool;
+    } else {
+      reason = 'mtime_fallback';
+      chosenPool = evaluated;
+    }
+    ambiguous = isActivityFirstAmbiguous(chosenPool, nowMs);
+    pool = chosenPool.slice(0, 10).map(({ sessionId, workspace, updatedAtMs, recencySource, sourcePath }) => ({
+      sessionId,
+      workspace,
+      updatedAtMs,
+      recencySource,
+      sourcePath,
+    }));
+  } else {
+    const rtWs = activeRuntime.filter((c) => c.workspaceMatch);
+    if (rtWs.length > 0) {
+      reason = 'runtime_workspace';
+      pool = rtWs;
+    } else if (activeRuntime.length > 0) {
+      reason = 'runtime_active';
+      pool = activeRuntime;
+    } else if (options.workspace) {
+      const wsMatches: SessionCandidate[] = [];
+      for (const t of rankedTranscripts.slice(0, CLAUDE_WORKSPACE_PEEK_LIMIT)) {
+        const cwd = await peekClaudeCwd(t.s.path);
+        if (sameWorkspace(cwd, options.workspace)) {
+          wsMatches.push({ sessionId: t.id, workspace: cwd, updatedAtMs: t.mtimeMs, sourcePath: t.s.path });
+        }
+      }
+      if (wsMatches.length > 0) {
+        reason = 'workspace_recent';
+        pool = wsMatches;
       }
     }
-    if (wsMatches.length > 0) {
-      reason = 'workspace_recent';
-      pool = wsMatches;
-    }
-  }
 
-  if (pool.length === 0) {
-    reason = 'most_recent';
-    pool = rankedTranscripts.slice(0, 5).map((t) => ({
-      sessionId: t.id, updatedAtMs: t.mtimeMs, sourcePath: t.s.path,
-    }));
+    if (pool.length === 0) {
+      reason = 'most_recent';
+      pool = rankedTranscripts.slice(0, 5).map((t) => ({
+        sessionId: t.id,
+        updatedAtMs: t.mtimeMs,
+        sourcePath: t.s.path,
+      }));
+    }
+
+    ambiguous =
+      reason === 'runtime_workspace' || reason === 'runtime_active'
+        ? pool.length > 1
+        : pool.length > 1 && pool[0]!.updatedAtMs === pool[1]!.updatedAtMs;
   }
 
   const chosen = pool[0]!;
-  const ambiguous =
-    reason === 'runtime_workspace' || reason === 'runtime_active'
-      ? pool.length > 1
-      : pool.length > 1 && pool[0]!.updatedAtMs === pool[1]!.updatedAtMs;
 
   // Gather ONLY the chosen session's transcript, its own subagents, its runtime json, and provider quota.
   const subPrefix = `/${chosen.sessionId}/`;
@@ -489,12 +939,14 @@ export class ProviderSessionMonitor {
   private cursors = new SourceCursorStore();
   private currentSelection?: SessionSelection;
   private readonly codexHeaderCache = new Map<string, CodexHeaderCacheEntry>();
+  private readonly tailActivityCache = new Map<string, TailActivityCacheEntry>();
   private workspace?: string;
 
   constructor(
     public readonly provider: ProviderId,
     private readonly options: (CodexDiscoveryOptions & ClaudeDiscoveryOptions) & {
       workspace?: string;
+      selectionPolicy?: SelectionPolicy;
       checkPidLiveness?: boolean;
       nowMs?: () => number;
     } = {}
@@ -526,8 +978,14 @@ export class ProviderSessionMonitor {
             workspace: this.workspace,
             nowMs: this.options.nowMs?.(),
             headerCache: this.codexHeaderCache,
+            tailCache: this.tailActivityCache,
           })
-        : await selectClaudeSession({ ...this.options, workspace: this.workspace });
+        : await selectClaudeSession({
+            ...this.options,
+            workspace: this.workspace,
+            nowMs: this.options.nowMs?.(),
+            tailCache: this.tailActivityCache,
+          });
 
     const prevId = this.currentSelection?.sessionId;
     const switched = Boolean(prevId && selection.sessionId !== prevId);

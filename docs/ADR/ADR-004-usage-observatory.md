@@ -269,3 +269,37 @@ Validazione eseguita il 2026-11-24 su Windows (`Node.js v24.11.1`, `VS Code 1.14
   - **Refresh idle (10 iterazioni consecutive, `0` file riletti, `0` notifiche ridondanti, riferimenti `usage`/`context` preservati):** Codex media `48,1 ms` (max `51,2 ms`), Claude media `107,4 ms` (max `115,3 ms`), combinato `155,5 ms` (~5,2% del periodo da `3.000 ms`).
   - **Latenza incrementale (fixture controllata, 10 append):** media `7,5 ms` (max `8,3 ms`); 10 cambi sessione alternati senza accumulo di stato (`finalInferenceCount: 50`).
   - **Memoria & storage:** picco iniziale combinato `234,8 MB RSS` / `97,3 MB heap` *(baseline `234,3 MB RSS`)*; steady state post-GC su 20 tick idle `22,6 MB → 22,9 MB heap` (nessun leak); storage persistente su disco `0 B`.
+
+---
+
+## 9. Variazione — Politica di Selezione Activity-First (2026-11-25)
+
+A rettifica della precedenza workspace-centric definita in ADR-003 per il monitoraggio live, `UsageObservatory` adotta esplicitamente `selectionPolicy: 'activity_first'` nei propri `ProviderSessionMonitor`:
+
+- **Precedenza Observatory:** sessione principale con timestamp di evento utente/agentico osservato più recente (`reason: 'activity_recent'`, inclusa l'attività attribuita ai subagent senza promuoverli a sessione primaria) → processo runtime Claude esplicitamente attivo in assenza di eventi già scritti nel transcript (`runtime_active`) → fallback esplicito su `mtime` (`mtime_fallback`).
+- **Workspace e processi idle:** il workspace VS Code diventa metadato descrittivo (e tie-breaker solo a parità esatta di timestamp); un processo runtime `idle` non sovrascrive un transcript con attività osservata più recente; file toccati senza nuovi eventi agentici non rubano la selezione.
+- **Isolamento Harness Auditor (ADR-006):** `selectCodexSession` e `selectClaudeSession` mantengono `selectionPolicy: 'workspace_first'` per l'Auditor (`src/auditor/collect.ts`), preservando integralmente la pertinenza workspace-centric delle evidenze di audit.
+
+---
+
+## 10. Estensione — Context Budget (2026-11-26)
+
+Introdotto il **Context Budget** personale, indipendente dalla context window del modello e dalle soglie di `PreventiveMonitor` (ADR-005):
+
+- **Configurazione nativa per provider:** `sentra.contextBudget.codex` e `sentra.contextBudget.claude` (`number | null`, minimo `1000` token, `null` = disattivato) in `package.json`, modificabili direttamente dalla Sidebar senza riavvio.
+- **Calcolo deterministico (`computeContextBudgetMetrics` in `src/observatory/metrics.ts`):** eseguito integralmente su `context.series` (osservazioni originali valide e deduplicate della sessione principale, mai sulla serie decimata), con esclusione di aggregati server-side (`isAggregatedServerSide`) e osservazioni prive di `totalInputTokens`. Restituisce `currentExcessTokens`, `observedInputTokens`, `cumulativeExcessTokens`, `hypotheticalCappedInputTokens`, `theoreticalInputReductionPercent` e `coverage` (`disabled | complete | partial | unavailable`), memorizzati in `WeakMap` per `(context.series, budgetTokens)` per azzerare il costo sui tick idle.
+- **Semantica:** la simulazione assume lo stesso numero di inferenze con input limitato al budget configurato; non equivale a risparmio garantito di usage, costo economico o quota di abbonamento.
+
+---
+
+## 10. Estensione — Context Budget Deterministico (2026-11-26)
+
+Introdotta la funzionalità **Context Budget** (`computeContextBudgetMetrics` in `src/observatory/metrics.ts`), configurabile separatamente per provider tramite le impostazioni native VS Code `sentra.contextBudget.codex` e `sentra.contextBudget.claude` (token assoluti `>= 1000` oppure `null` per disattivare), indipendente dalla `contextWindowTokens` del modello e dalle soglie di `PreventiveMonitor`:
+
+- **Scope e formule:** calcolate deterministicamente su tutte le osservazioni originali valide e deduplicate della sessione principale (`context.series`, non sulla serie decimata), escludendo aggregati server-side (`isAggregatedServerSide`) e punti privi di `totalInputTokens`:
+  - `Current Excess = max(0, currentContext - budget)` (`overBudget` solo per `currentContext > budget`)
+  - `Observed Input = sum(input_i)` sulle inferenze valide incluse
+  - `Cumulative Excess = sum(max(0, input_i - budget))`
+  - `Hypothetical Capped Input = Observed Input - Cumulative Excess`
+  - `Theoretical Input Reduction = (Cumulative Excess / Observed Input) * 100`
+- **Semantica e caching:** la simulazione assume lo stesso numero di inferenze con input limitato al budget e **non** rappresenta un risparmio garantito di usage, quota o costo. I risultati sono memorizzati in `WeakMap` su `context.series` per garantire costo `O(1)` sui tick idle e ricalcolo retrospettivo immediato al cambio di budget o sessione.

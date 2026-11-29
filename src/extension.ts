@@ -1,13 +1,10 @@
 import * as vscode from 'vscode';
-import {
-  formatAuditReportJson,
-  formatAuditReportMarkdown,
-  runHarnessAudit,
-} from './auditor/report.js';
+import { runHarnessAudit } from './auditor/report.js';
 import type { AuditOptions, HarnessAuditReport } from './auditor/types.js';
 import { PreventiveMonitor, type MonitoringListener } from './monitoring/monitoring.js';
 import type { MonitoringSnapshot } from './monitoring/rules.js';
 import { UsageObservatory, type ObservatoryHandle } from './observatory/observatory.js';
+import { SentraUiController } from './ui/controller.js';
 
 export interface SentraExtensionHandle extends ObservatoryHandle {
   getMonitoringSnapshot(): MonitoringSnapshot;
@@ -17,6 +14,7 @@ export interface SentraExtensionHandle extends ObservatoryHandle {
 
 let activeObservatory: UsageObservatory | undefined;
 let activeMonitor: PreventiveMonitor | undefined;
+let activeUi: SentraUiController | undefined;
 
 function currentWorkspacePath(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -62,6 +60,22 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
     return promise;
   };
 
+  const observatory = new UsageObservatory({ workspace: currentWorkspacePath() });
+  const monitor = new PreventiveMonitor(observatory);
+  const ui = new SentraUiController(context, {
+    observatory: observatory.createHandle(),
+    monitor: {
+      getSnapshot: () => monitor.getSnapshot(),
+      onDidUpdate: (listener) => monitor.onDidUpdate(listener),
+    },
+    runAudit,
+    getWorkspacePath: currentWorkspacePath,
+  });
+
+  activeObservatory = observatory;
+  activeMonitor = monitor;
+  activeUi = ui;
+
   const auditCmd = vscode.commands.registerCommand('sentra.runHarnessAudit', async () => {
     const pick = await vscode.window.showQuickPick(
       [
@@ -73,33 +87,38 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
     if (!pick) return;
 
     try {
-      const report = await runAudit();
-      const content = pick.format === 'json' ? formatAuditReportJson(report) : formatAuditReportMarkdown(report);
-      const doc = await vscode.workspace.openTextDocument({ content, language: pick.format });
-      await vscode.window.showTextDocument(doc, { preview: false });
+      await ui.runAuditCommand(pick.format);
     } catch {
       void vscode.window.showErrorMessage('Sentra: Harness Audit failed to complete.');
     }
   });
 
-  const observatory = new UsageObservatory({ workspace: currentWorkspacePath() });
-  const monitor = new PreventiveMonitor(observatory);
-  activeObservatory = observatory;
-  activeMonitor = monitor;
+  const openDashboardCmd = vscode.commands.registerCommand('sentra.openDashboard', () => {
+    ui.openDashboard('observatory');
+  });
+
+  const openAuditorCmd = vscode.commands.registerCommand('sentra.openAuditor', () => {
+    ui.openDashboard('auditor');
+  });
 
   const wsListener = vscode.workspace.onDidChangeWorkspaceFolders(() => {
     observatory.setWorkspace(currentWorkspacePath());
+    ui.onWorkspaceChanged();
   });
 
   context.subscriptions.push(
     verifyCmd,
     auditCmd,
+    openDashboardCmd,
+    openAuditorCmd,
     wsListener,
     {
       dispose: () => {
         inFlightAudits.clear();
+        ui.dispose();
         monitor.dispose();
         observatory.dispose();
+        if (activeUi === ui) activeUi = undefined;
         if (activeMonitor === monitor) activeMonitor = undefined;
         if (activeObservatory === observatory) activeObservatory = undefined;
       },
@@ -107,6 +126,7 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
   );
 
   // Non-blocking startup: initial refresh runs asynchronously after activate() returns.
+  // Never auto-opens the Dashboard panel.
   observatory.start();
   return {
     ...observatory.createHandle(),
@@ -117,8 +137,10 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
 }
 
 export function deactivate(): void {
+  activeUi?.dispose();
   activeMonitor?.dispose();
   activeObservatory?.dispose();
+  activeUi = undefined;
   activeMonitor = undefined;
   activeObservatory = undefined;
 }

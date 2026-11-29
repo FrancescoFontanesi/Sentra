@@ -13,7 +13,14 @@ interface ExtensionManifest {
   activationEvents: string[];
   main: string;
   contributes?: {
+    viewsContainers?: {
+      activitybar?: Array<{ id: string; title: string; icon: string }>;
+    };
+    views?: Record<string, Array<{ type: string; id: string; name: string }>>;
     commands?: Array<{ command: string; title: string }>;
+    configuration?: {
+      properties?: Record<string, { type?: string | string[]; default?: unknown; minimum?: number }>;
+    };
   };
   dependencies?: Record<string, string>;
 }
@@ -40,7 +47,7 @@ test('compiled entry point declared in manifest exists', () => {
   assert.equal(fs.existsSync(entryPoint), true, `Missing entry point: ${entryPoint}`);
 });
 
-test('declared commands match onStartupFinished activation and ADR-006 on-demand audit', () => {
+test('declared commands and sidebar view match ADR-001 through ADR-007', () => {
   assert.deepEqual(manifest.activationEvents, ['onStartupFinished']);
   const commands = manifest.contributes?.commands ?? [];
   assert.deepEqual(commands, [
@@ -52,5 +59,25 @@ test('declared commands match onStartupFinished activation and ADR-006 on-demand
       command: 'sentra.runHarnessAudit',
       title: 'Sentra: Run Harness Audit',
     },
+    {
+      command: 'sentra.openDashboard',
+      title: 'Sentra: Open Dashboard',
+    },
+    {
+      command: 'sentra.openAuditor',
+      title: 'Sentra: Open Harness Auditor',
+    },
   ]);
+  const containers = manifest.contributes?.viewsContainers?.activitybar ?? [];
+  assert.equal(containers.some((c) => c.id === 'sentra'), true);
+  const views = manifest.contributes?.views?.sentra ?? [];
+  assert.equal(views.some((v) => v.id === 'sentra.sidebarView' && v.type === 'webview'), true);
+  const configProps = manifest.contributes?.configuration?.properties ?? {};
+  assert.ok(configProps['sentra.contextBudget.codex'], 'sentra.contextBudget.codex must be registered in package.json');
+  assert.ok(configProps['sentra.contextBudget.claude'], 'sentra.contextBudget.claude must be registered in package.json');
+  assert.equal(
+    fs.existsSync(path.join(rootDir, 'out', 'webview', 'webview', 'main.js')),
+    true,
+    'Compiled webview ES module entry point must exist'
+  );
 });

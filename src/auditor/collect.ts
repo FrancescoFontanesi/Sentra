@@ -1465,6 +1465,7 @@ async function collectCodexRuntime(
       env: options.env,
       homeDir: options.homeDir,
       workspace: options.workspace,
+      selectionPolicy: 'workspace_first',
       nowMs: options.nowMs?.(),
     });
   } catch (err) {
@@ -2399,6 +2400,7 @@ async function collectClaudeRuntime(
       env: options.env,
       homeDir: options.homeDir,
       workspace: options.workspace,
+      selectionPolicy: 'workspace_first',
       checkPidLiveness: options.checkPidLiveness,
     });
   } catch (err) {

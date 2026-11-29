@@ -1,0 +1,521 @@
+// Operational sidebar (ADR-007 §5): four sections that answer "when should I intervene?".
+// The DOM is mounted once and updated in place; the Context chart takes whatever height is left.
+
+import { stepContextBudget, type AlertItemVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
+import { RecentContextChart } from './charts.js';
+import { createButton, createRule, el, fmtClock, fmtTokens, NihilTickMeterWidget, ProviderSelectorWidget } from './components.js';
+import { animateCounter, decodeElement, reducedMotion, triggerPulseClass } from './motion.js';
+
+// Plain-language consequence for each preventive rule; thresholds and evidence stay in the dashboard.
+const ALERT_DETAIL: Record<string, (a: AlertItemVM) => string> = {
+  context_pressure: () => 'The model context window is close to full',
+  context_growth: () => 'Input per inference keeps growing',
+  repeated_context_processing: () => 'The same large context is being read again and again',
+  agentic_intensity: (a) => `${a.observedDisplay} in the ${a.turnPhaseLabel ?? 'latest turn'}`,
+  consumption_acceleration: () => 'Input per minute rose sharply against the previous 5 min',
+  quota_pressure: (a) => `${a.observedDisplay} of this window used`,
+};
+
+interface QuotaRow {
+  root: HTMLDivElement;
+  label: HTMLSpanElement;
+  value: HTMLSpanElement;
+  meter: NihilTickMeterWidget;
+}
+
+// Limits sit on a 32K grid, so whole thousands read better than 256.0K.
+function fmtLimit(n: number): string {
+  return n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(2)}M` : `${Math.round(n / 1_000)}K`;
+}
+
+function section(tag: string): { root: HTMLElement; head: HTMLDivElement; aside: HTMLSpanElement } {
+  const root = el('section', 'sb-sec');
+  const head = el('div', 'sb-sec__head');
+  const aside = el('span', 'sb-aside');
+  // Tag: index in ink, name in ink-muted ("01 / CONTEXT").
+  const h = el('h2', 'sb-tag');
+  const [index, name] = tag.split(' / ');
+  h.append(el('b', undefined, `${index} /`), ' ', el('span', 'sb-tag__name', name));
+  head.append(h, aside);
+  root.append(head);
+  return { root, head, aside };
+}
+
+// Section separator: the + hairline inside a box that takes spare height (capped in CSS).
+function divider(): HTMLDivElement {
+  const d = el('div', 'sb-div');
+  d.append(createRule());
+  return d;
+}
+
+function kv(label: string): { row: HTMLDivElement; value: HTMLSpanElement } {
+  const row = el('div', 'sb-kv');
+  const value = el('span', 'sb-kv__v', '—');
+  row.append(el('span', 'sb-kv__k', label), value);
+  return { row, value };
+}
+
+export class SidebarView {
+  private readonly dial: ProviderSelectorWidget;
+  private readonly bannerSlot: HTMLDivElement;
+
+  private readonly ctxAside: HTMLSpanElement;
+  private readonly ctxValueEl: HTMLSpanElement;
+  private readonly limitBtn: HTMLButtonElement;
+  private readonly limitBar: HTMLDivElement;
+  private readonly limitFill: HTMLDivElement;
+  private readonly limitOver: HTMLDivElement;
+  private readonly limitTick: HTMLDivElement;
+  private readonly limitNoteEl: HTMLParagraphElement;
+  private readonly chartCountEl: HTMLSpanElement;
+  private readonly chart: RecentContextChart;
+
+  private readonly rateAside: HTMLSpanElement;
+  private readonly rateValueEl: HTMLSpanElement;
+  private readonly rateSplitEl: HTMLParagraphElement;
+  private readonly rateDeltaEl: HTMLParagraphElement;
+  private readonly rateDeltaInline: HTMLSpanElement;
+  private readonly cachedEl: HTMLSpanElement;
+
+  private readonly quotaAside: HTMLSpanElement;
+  private readonly quotaHost: HTMLDivElement;
+  private readonly quotaRows = new Map<string, QuotaRow>();
+
+  private readonly attnTag: HTMLElement;
+  private readonly attnAside: HTMLSpanElement;
+  private readonly attnList: HTMLUListElement;
+  private readonly attnFoot: HTMLDivElement;
+  private readonly attnLackEl: HTMLParagraphElement;
+  private readonly attnFootBtn: HTMLButtonElement;
+  private readonly shell: HTMLElement;
+  private fitFrame = 0;
+  private lastAttnSig = '';
+  private lastVm?: SidebarViewModel;
+  private pendingLimit: number | null = null;
+  private pendingProvider: UiProviderId | null = null;
+  private pendingTimer = 0;
+  private pendingPostedAt = 0;
+  private lastWheelAt = 0;
+
+  constructor(root: HTMLElement, private readonly post: (msg: WebviewToHostMessage) => void) {
+    const shell = el('main', 'shell shell--sidebar');
+    this.shell = shell;
+    shell.dataset.fit = '0';
+    shell.setAttribute('aria-label', 'Sentra session monitor');
+
+    // Header: wordmark + dashboard, then the provider selector (session details live in the dashboard).
+    const top = el('header', 'top-bar');
+    const wm = el('div', 'wordmark');
+    wm.append(el('span', 'wordmark__name', 'SENTRA'));
+    top.append(
+      wm,
+      createButton('Dashboard ↗', () => post({ type: 'openDashboard', view: 'observatory' }), {
+        variant: 'bare',
+        ariaLabel: 'Open Sentra dashboard',
+      })
+    );
+    this.dial = new ProviderSelectorWidget((provider) => post({ type: 'selectProvider', provider }));
+    this.bannerSlot = el('div', 'sb-banner');
+    shell.append(top, this.dial.element, this.bannerSlot);
+
+    // 01 / Context — current size, personal limit, recent trace (the flexible part of the column)
+    const ctx = section('01 / CONTEXT');
+    this.ctxAside = ctx.aside;
+    const big = el('div', 'sb-big');
+    this.ctxValueEl = el('span', 'sb-big__num', '—');
+    big.append(this.ctxValueEl, el('span', 'sb-big__unit', 'tokens'));
+
+    // Personal limit: click types a value, wheel or arrow keys move it by 32K.
+    const limitBox = el('div', 'sb-limitbox');
+    limitBox.title = 'Scroll or use ↑ ↓ to change by 32K · click the value to type it';
+    const limitRow = el('div', 'sb-kv');
+    this.limitBtn = createButton('Set limit', () => post({ type: 'promptContextBudget' }), {
+      variant: 'bare',
+      ariaLabel: 'Personal context limit. Click to type a value, arrow up or down to change by 32K',
+    });
+    limitRow.append(el('span', 'sb-kv__k', 'Personal limit'), this.limitBtn);
+
+    this.limitBar = el('div', 'sb-limit');
+    this.limitBar.setAttribute('aria-hidden', 'true');
+    this.limitFill = el('div', 'sb-limit__fill');
+    this.limitOver = el('div', 'sb-limit__over');
+    this.limitTick = el('div', 'sb-limit__tick');
+    this.limitBar.append(this.limitFill, this.limitOver, this.limitTick);
+    limitBox.append(limitRow, this.limitBar);
+    this.limitNoteEl = el('p', 'sb-text');
+
+    limitBox.addEventListener(
+      'wheel',
+      (ev: WheelEvent) => {
+        if (Math.abs(ev.deltaY) < 1) return;
+        ev.preventDefault();
+        const now = Date.now();
+        if (now - this.lastWheelAt < 60) return;
+        this.lastWheelAt = now;
+        this.stepLimit(ev.deltaY < 0 ? 1 : -1);
+      },
+      { passive: false }
+    );
+    this.limitBtn.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') return;
+      ev.preventDefault();
+      this.stepLimit(ev.key === 'ArrowUp' ? 1 : -1);
+    });
+
+    ctx.root.append(big, limitBox, this.limitNoteEl);
+
+    // Direct child of the shell so it can take the leftover height, capped in CSS.
+    const chartBox = el('div', 'sb-chartbox');
+    const chartHead = el('div', 'sb-kv sb-kv--sm');
+    this.chartCountEl = el('span', 'sb-aside');
+    chartHead.append(el('span', 'sb-kv__k', 'Recent context'), this.chartCountEl);
+    this.chart = new RecentContextChart();
+    chartBox.append(chartHead, this.chart.element);
+
+    // 02 / Processing rate — size × frequency ≈ input per minute
+    const rate = section('02 / PROCESSING RATE');
+    this.rateAside = rate.aside;
+    const rateBig = el('div', 'sb-big sb-big--md');
+    this.rateValueEl = el('span', 'sb-big__num', '—');
+    this.rateDeltaInline = el('span', 'sb-big__delta');
+    rateBig.append(this.rateValueEl, el('span', 'sb-big__unit', 'tokens / min'), this.rateDeltaInline);
+    this.rateSplitEl = el('p', 'sb-split');
+    this.rateDeltaEl = el('p', 'sb-note sb-rate-delta');
+    const cached = kv('Cached input / min');
+    cached.row.classList.add('sb-kv--sm');
+    this.cachedEl = cached.value;
+    rate.root.append(rateBig, this.rateSplitEl, this.rateDeltaEl, cached.row);
+
+    // 03 / Subscription quota — what is left, and when it resets
+    const quota = section('03 / SUBSCRIPTION QUOTA');
+    this.quotaAside = quota.aside;
+    this.quotaHost = el('div', 'sb-quota');
+    quota.root.append(this.quotaHost);
+
+    // 04 / Attention required — named conditions, one line when there are none
+    const attn = section('04 / ATTENTION REQUIRED');
+    this.attnTag = attn.head.firstElementChild as HTMLElement;
+    this.attnAside = attn.aside;
+    this.attnList = el('ul', 'sb-attn');
+    this.attnLackEl = el('p', 'sb-text');
+    attn.root.append(this.attnLackEl, this.attnList);
+
+    this.attnFoot = el('div', 'sb-foot');
+    this.attnFootBtn = createButton('Inspect session ↗', () => post({ type: 'openDashboard', view: 'observatory' }), {
+      variant: 'bare',
+      ariaLabel: 'Inspect this session in the dashboard',
+    });
+    this.attnFoot.append(this.attnFootBtn);
+
+    shell.append(
+      divider(),
+      ctx.root,
+      chartBox,
+      divider(),
+      rate.root,
+      divider(),
+      quota.root,
+      divider(),
+      attn.root,
+      this.attnFoot
+    );
+    root.replaceChildren(shell);
+    // Figures count up from 0 on the first data (Counter: 16 steps).
+    animateCounter(this.ctxValueEl, 0, (v) => fmtTokens(v));
+    animateCounter(this.rateValueEl, 0, (v) => fmtTokens(v));
+
+    window.addEventListener('resize', () => this.scheduleFit());
+    void document.fonts?.ready.then(() => this.scheduleFit());
+  }
+
+  private scheduleFit(): void {
+    cancelAnimationFrame(this.fitFrame);
+    this.fitFrame = requestAnimationFrame(() => this.fit());
+  }
+
+  /**
+   * Keeps the whole sidebar inside the view without scrolling. The chart gives way first (flex);
+   * then fit levels 1–4 tighten the layout without dropping data (details move to tooltips);
+   * level 5 shrinks the chart to a strip, level 6 hides it (the figures stay); then trailing
+   * conditions fold into "+N more ↗".
+   * Scrolling is the last resort for tiny views.
+   */
+  private fit(): void {
+    const s = this.shell;
+    const over = () => s.scrollHeight > s.clientHeight + 1;
+    const items = [...this.attnList.children] as HTMLElement[];
+    for (const li of items) li.hidden = false;
+    s.dataset.fit = '0';
+    for (let level = 1; level <= 6 && over(); level += 1) s.dataset.fit = String(level);
+    let folded = 0;
+    while (over() && folded < items.length - 1) {
+      folded += 1;
+      items[items.length - folded]!.hidden = true;
+    }
+    this.attnFootBtn.textContent = folded > 0 ? `+${folded} more ↗` : 'Inspect session ↗';
+    this.attnFootBtn.setAttribute(
+      'aria-label',
+      folded > 0 ? `${folded} more condition${folded === 1 ? '' : 's'}: inspect in the dashboard` : 'Inspect this session in the dashboard'
+    );
+    if (over()) s.dataset.fit = 'overflow';
+  }
+
+  update(vm: SidebarViewModel): void {
+    const first = this.lastVm === undefined;
+    this.lastVm = vm;
+    // Never bleed an optimistic limit from one provider onto another; drop once confirmed or after 3 s.
+    if (this.pendingLimit !== null && this.pendingProvider !== vm.selectedProvider) {
+      this.pendingLimit = null;
+      this.pendingProvider = null;
+    } else if (
+      this.pendingLimit !== null &&
+      !this.pendingTimer &&
+      (vm.context.budgetTokens === this.pendingLimit || Date.now() - this.pendingPostedAt > 3_000)
+    ) {
+      this.pendingLimit = null;
+      this.pendingProvider = null;
+    }
+    this.updateHeader(vm);
+    this.updateContext(vm);
+    this.updateRate(vm);
+    this.updateQuota(vm);
+    this.updateAttention(vm);
+    this.fit();
+    if (first) this.intro();
+  }
+
+  /**
+   * Opening sequence, once per load (Cyber Nihilism Reveal): the provider name slides in, then each
+   * section lands as a construct reveal, 120 ms apart (≤ 6 reveals); section names decode, figures
+   * count up from 0 in 16 steps and the context trace draws itself. Nothing fades.
+   */
+  private intro(): void {
+    if (reducedMotion() || document.hidden) return;
+    this.dial.intro();
+    const blocks = [...this.shell.querySelectorAll<HTMLElement>(':scope > .sb-sec, :scope > .sb-chartbox')].slice(0, 6);
+    blocks.forEach((b, i) => {
+      const delay = 120 + i * 120;
+      b.style.setProperty('--rv-delay', `${delay}ms`);
+      b.classList.add('rv');
+      const name = b.querySelector<HTMLElement>('.sb-tag__name');
+      if (name) {
+        const text = name.textContent ?? '';
+        decodeElement(name, '', false);
+        window.setTimeout(() => decodeElement(name, text), delay + 360);
+      }
+    });
+    this.chart.element.classList.add('is-intro');
+    window.setTimeout(() => {
+      for (const b of blocks) b.classList.remove('rv');
+      this.chart.element.classList.remove('is-intro');
+    }, 2_000);
+  }
+
+  private updateHeader(vm: SidebarViewModel): void {
+    const id = vm.identity;
+    this.dial.update(vm.selectedProvider, vm.otherProviderAlerts);
+
+    this.bannerSlot.replaceChildren();
+    if (id.status === 'error') {
+      const s = el('div', 'state-strip state-strip--err');
+      s.append(
+        el('span', 'sb-strong', 'Sentra could not read the session'),
+        el('span', 'sb-text', id.lastError ?? 'Refresh failed'),
+        createButton('Retry', () => this.post({ type: 'refreshObservatory' }), { variant: 'outline' })
+      );
+      this.bannerSlot.append(s);
+    } else if (id.status === 'unavailable' || id.status === 'no_session') {
+      const s = el('div', 'state-strip');
+      s.append(
+        el('span', 'sb-text', id.status === 'unavailable' ? `${id.providerLabel} not detected on this machine` : 'No session observed yet')
+      );
+      this.bannerSlot.append(s);
+    }
+  }
+
+  // Optimistic: the new limit shows at once and is saved once the wheel stops, pinned to its provider.
+  private stepLimit(dir: 1 | -1): void {
+    const vm = this.lastVm;
+    if (!vm) return;
+    const targetProvider = vm.selectedProvider;
+    const next = stepContextBudget(this.currentLimit(vm), vm.context.currentTokens, dir, vm.context.windowTokens);
+    this.pendingLimit = next;
+    this.pendingProvider = targetProvider;
+    window.clearTimeout(this.pendingTimer);
+    this.pendingTimer = window.setTimeout(() => {
+      this.pendingTimer = 0;
+      this.pendingPostedAt = Date.now();
+      this.post({ type: 'setContextBudget', tokens: next, provider: targetProvider });
+    }, 400);
+    this.updateContext(vm);
+    this.updateAttention(vm);
+    this.fit();
+  }
+
+  private currentLimit(vm: SidebarViewModel): number | null {
+    if (this.pendingLimit !== null && this.pendingProvider === vm.selectedProvider) return this.pendingLimit;
+    return vm.context.budget.enabled && vm.context.budgetTokens ? vm.context.budgetTokens : null;
+  }
+
+  private updateContext(vm: SidebarViewModel): void {
+    const c = vm.context;
+    const limit = this.currentLimit(vm);
+    const cur = c.currentTokens;
+    const over = limit !== null && cur !== null && cur > limit;
+
+    this.ctxAside.textContent = cur !== null && !c.isFromLatestInference ? 'From an earlier inference' : '';
+    this.ctxValueEl.classList.toggle('crit-ink', over);
+    animateCounter(this.ctxValueEl, cur, (v) => fmtTokens(v));
+
+    this.limitBtn.textContent = limit !== null ? `[ ${fmtLimit(limit)} ]` : '[ Set limit ]';
+    this.limitBar.hidden = limit === null || cur === null;
+    if (limit !== null && cur !== null) {
+      // Leave headroom on the right so the limit tick never sits on the edge.
+      const scale = Math.max(limit * 1.25, cur * 1.05);
+      const pct = (v: number) => `${((v / scale) * 100).toFixed(2)}%`;
+      this.limitFill.style.width = pct(Math.min(cur, limit));
+      this.limitOver.style.left = pct(limit);
+      this.limitOver.style.width = over ? pct(cur - limit) : '0%';
+      this.limitTick.style.left = pct(limit);
+    }
+    this.limitNoteEl.className = over ? 'sb-text crit-ink' : 'sb-text';
+    this.limitNoteEl.textContent =
+      limit === null
+        ? 'No personal limit set'
+        : cur === null
+          ? 'Context not observed yet'
+          : over
+            ? `+${fmtTokens(cur - limit)} tokens above your limit`
+            : `${fmtTokens(limit - cur)} tokens below your limit`;
+
+    const n = vm.series.rawPointCount;
+    this.chartCountEl.textContent = n > 0 ? `Last ${n}` : '';
+    this.chartCountEl.title = `Last ${n} inference${n === 1 ? '' : 's'}`;
+    this.chart.update(vm.series, limit);
+  }
+
+  private updateRate(vm: SidebarViewModel): void {
+    const br = vm.burnRate;
+    this.rateAside.textContent = br.coverage === 'partial' ? 'Last 5 min · partial data' : 'Last 5 min';
+    animateCounter(this.rateValueEl, br.inputPerMin, (v) => fmtTokens(v));
+
+    const ipm = br.inferencesPerMin;
+    this.rateSplitEl.replaceChildren();
+    if (br.inputPerMin !== null && ipm !== null && ipm > 0) {
+      // Same window, same scope: input/min = (input/min ÷ inferences/min) × inferences/min.
+      this.rateSplitEl.append(
+        '≈ ',
+        el('b', undefined, fmtTokens(br.inputPerMin / ipm)),
+        '/inf × ',
+        el('b', undefined, ipm.toFixed(1)),
+        ' inf/min'
+      );
+    } else {
+      this.rateSplitEl.textContent = br.coverage === 'unavailable' ? 'Insufficient data' : 'No inferences in the last 5 min';
+    }
+
+    const r = br.ratio;
+    this.rateDeltaEl.hidden = r === null;
+    this.rateDeltaInline.textContent = '';
+    if (r !== null) {
+      const d = Math.round((r - 1) * 100);
+      this.rateDeltaEl.textContent = d === 0 ? 'Same as previous 5 min' : `${d > 0 ? '+' : '−'}${Math.abs(d)}% vs previous 5 min`;
+      // Fit level 4 shows this short form beside the figure instead of the full line.
+      this.rateDeltaInline.textContent = d === 0 ? '±0%' : `${d > 0 ? '+' : '−'}${Math.abs(d)}%`;
+      this.rateDeltaInline.title = this.rateDeltaEl.textContent;
+    }
+    this.cachedEl.textContent = fmtTokens(br.cacheReadPerMin);
+  }
+
+  private updateQuota(vm: SidebarViewModel): void {
+    const sub = vm.subscription;
+    // Fresh observations need no stamp; a cached one says so (time in the tooltip).
+    this.quotaAside.textContent = sub.freshness === 'cached' ? 'Cached' : '';
+    this.quotaAside.title = sub.lastObservedAtMs !== undefined ? `Last observed ${fmtClock(sub.lastObservedAtMs)}` : '';
+
+    const wins = sub.windows.slice(0, 2);
+    const message =
+      sub.freshness === 'stale' || sub.freshness === 'expired_reset'
+        ? 'Quota unavailable — last observation expired'
+        : wins.length === 0
+          ? 'Quota not observed yet'
+          : null;
+    if (message) {
+      this.quotaRows.clear();
+      this.quotaHost.replaceChildren(el('p', 'sb-text', message));
+      return;
+    }
+
+    const keep = new Set(wins.map((w) => w.id));
+    for (const [wid, row] of this.quotaRows) {
+      if (!keep.has(wid)) {
+        row.root.remove();
+        this.quotaRows.delete(wid);
+      }
+    }
+    for (const child of [...this.quotaHost.children]) if (!child.classList.contains('sb-qrow')) child.remove();
+
+    for (const w of wins) {
+      let row = this.quotaRows.get(w.id);
+      if (!row) {
+        const root = el('div', 'sb-qrow');
+        const head = el('div', 'sb-kv');
+        const label = el('span', 'sb-kv__k');
+        const value = el('span', 'sb-kv__v');
+        head.append(label, value);
+        const meter = new NihilTickMeterWidget(20, `${w.label} quota remaining`);
+        root.append(head, meter.element);
+        row = { root, label, value, meter };
+        this.quotaRows.set(w.id, row);
+        this.quotaHost.append(root);
+      }
+      const unavailable = w.isStale || w.resetPassed;
+      const left = w.remainingPercent ?? (w.usedPercent !== null ? 100 - w.usedPercent : null);
+      const crit = w.alertSeverity === 'critical';
+      row.label.textContent = w.resetsAtMs !== undefined && !unavailable ? `${w.label} · resets ${fmtClock(w.resetsAtMs)}` : w.label;
+      row.value.className = crit ? 'sb-kv__v crit-ink' : 'sb-kv__v';
+      row.value.textContent = unavailable ? 'Unavailable' : left !== null ? `${left.toFixed(0)}% left` : '—';
+      row.meter.update(unavailable ? null : left, crit);
+    }
+  }
+
+  private updateAttention(vm: SidebarViewModel): void {
+    const items: Array<{ crit: boolean; title: string; detail: string }> = [];
+    const limit = this.currentLimit(vm);
+    if (limit !== null && vm.context.currentTokens !== null && vm.context.currentTokens > limit) {
+      items.push({ crit: false, title: 'Context above personal limit', detail: 'Consider reviewing the context' });
+    }
+    for (const a of vm.activeAlerts) {
+      items.push({
+        crit: a.severity === 'critical',
+        title: a.label,
+        detail: ALERT_DETAIL[a.ruleId]?.(a) ?? a.summary,
+      });
+    }
+
+    // Critical first, so folding under "+N more" never hides one before a warning.
+    items.sort((x, y) => Number(y.crit) - Number(x.crit));
+
+    // Unevaluable checks are reported, never folded into "none".
+    const lacking = vm.notEvaluableCount;
+    this.attnAside.textContent = items.length > 0 ? '' : 'None';
+    this.attnLackEl.hidden = lacking === 0;
+    this.attnLackEl.textContent = `${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
+    this.attnList.hidden = items.length === 0;
+    this.attnFoot.hidden = items.length === 0;
+    this.attnList.replaceChildren(
+      ...items.map((it) => {
+        const li = el('li', it.crit ? 'sb-attn__item is-crit' : 'sb-attn__item');
+        li.title = it.detail; // still readable when a fit level hides the detail line
+        li.append(el('span', 'sb-attn__glyph', it.crit ? '×' : '▲'), el('span', 'sb-strong', it.title), el('span', 'sb-text', it.detail));
+        return li;
+      })
+    );
+
+    const sig = items.map((it) => it.title).join('|');
+    if (sig && sig !== this.lastAttnSig) {
+      triggerPulseClass(this.attnTag, items.some((it) => it.crit) ? 'anim-crit-pulse' : 'anim-alert-pulse');
+    }
+    this.lastAttnSig = sig;
+  }
+}
