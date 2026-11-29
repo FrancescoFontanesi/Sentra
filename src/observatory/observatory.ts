@@ -42,6 +42,7 @@ export interface UsageObservatoryOptions {
   workspace?: string;
   refreshIntervalMs?: number;
   claudeQuotaStaleMs?: number;
+  subscriptionQuotaEnabled?: boolean;
   nowMs?: () => number;
   codex?: CodexDiscoveryOptions;
   claude?: ClaudeDiscoveryOptions & { checkPidLiveness?: boolean };
@@ -92,6 +93,7 @@ export class UsageObservatory {
   private readonly agyOpts: AntigravityDiscoveryOptions & { quota?: AntigravityQuotaCliOptions };
   private readonly agyQuotaPoller: AntigravityQuotaPoller;
   private lastIngestedAgyQuotaAtMs = -Infinity;
+  private subscriptionQuotaEnabled: boolean;
 
   private workspace?: string;
   private workspaceVersion = 0;
@@ -108,8 +110,10 @@ export class UsageObservatory {
     this.codexOpts = options.codex ?? {};
     this.claudeOpts = options.claude ?? {};
     this.agyOpts = options.antigravity ?? {};
+    this.subscriptionQuotaEnabled = options.subscriptionQuotaEnabled ?? true;
     this.agyQuotaPoller = new AntigravityQuotaPoller({
       ...this.agyOpts.quota,
+      enabled: (this.agyOpts.quota?.enabled ?? true) && this.subscriptionQuotaEnabled,
       nowMs: this.nowMs,
     });
 
@@ -196,6 +200,14 @@ export class UsageObservatory {
     this.workspace = workspace;
     this.workspaceVersion += 1;
     for (const p of ALL_PROVIDERS) this.monitors[p].setWorkspace(workspace);
+    if (this.started) void this.refreshAll();
+  }
+
+  /** Enables or disables Subscription Quota monitoring live across all providers. */
+  setSubscriptionQuotaEnabled(enabled: boolean): void {
+    if (this.disposed || enabled === this.subscriptionQuotaEnabled) return;
+    this.subscriptionQuotaEnabled = enabled;
+    this.agyQuotaPoller.setEnabled((this.agyOpts.quota?.enabled ?? true) && enabled);
     if (this.started) void this.refreshAll();
   }
 
@@ -307,6 +319,7 @@ export class UsageObservatory {
         const errSnap = computeProviderMetrics(provider, monitor.currentState, prevSel, now, {
           providerAvailable: true,
           claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+          subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
           lastError: sanitizeErrorMessage(err),
         });
         this.publishIfChanged(provider, errSnap, now);
@@ -319,17 +332,18 @@ export class UsageObservatory {
       const now = this.nowMs();
       const providerAvailable = res.selection.sessionId !== undefined || this.isProviderAvailable(provider);
       let quotaIngested = false;
-      if (provider === 'antigravity' && providerAvailable) {
+      if (provider === 'antigravity' && providerAvailable && this.subscriptionQuotaEnabled) {
         quotaIngested = this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest());
         // Non-blocking background CLI poll gated by 5-minute TTL + error backoff.
         void this.agyQuotaPoller.maybePoll(() => {
-          if (this.disposed) return;
+          if (this.disposed || !this.subscriptionQuotaEnabled) return;
           if (this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest())) {
             const qNow = this.nowMs();
             const sel = this.lastSelections.antigravity ?? res.selection;
             const qSnap = computeProviderMetrics('antigravity', monitor.currentState, sel, qNow, {
               providerAvailable: true,
               claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+              subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
             });
             this.publishIfChanged('antigravity', qSnap, qNow);
           }
@@ -350,10 +364,12 @@ export class UsageObservatory {
         ? updateTimeDependentMetrics(prev, monitor.currentState, res.selection, now, {
             providerAvailable,
             claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+            subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
           })
         : computeProviderMetrics(provider, monitor.currentState, res.selection, now, {
             providerAvailable,
             claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+            subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
           });
 
       this.lastSelections[provider] = res.selection;

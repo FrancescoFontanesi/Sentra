@@ -54,6 +54,7 @@ export interface QuotaWindowVM {
 export interface SubscriptionVM {
   freshness: 'observed' | 'cached' | 'stale' | 'expired_reset' | 'unavailable';
   freshnessLabel: string;
+  disabled?: boolean;
   lastObservedAtMs?: number;
   ageMs?: number;
   isCached: boolean;
@@ -327,6 +328,7 @@ export type WebviewToHostMessage =
   | { type: 'switchDashboardView'; view: DashboardViewId }
   | { type: 'openDashboard'; view?: DashboardViewId }
   | { type: 'refreshObservatory' }
+  | { type: 'openSettings' }
   | { type: 'promptContextBudget' }
   | { type: 'setContextBudget'; tokens: number; provider?: UiProviderId }
   | { type: 'runAudit'; providers?: UiProviderId[] }
@@ -400,6 +402,8 @@ export function parseWebviewMessage(raw: unknown): WebviewToHostMessage | undefi
     }
     case 'refreshObservatory':
       return { type: 'refreshObservatory' };
+    case 'openSettings':
+      return { type: 'openSettings' };
     case 'promptContextBudget':
       return { type: 'promptContextBudget' };
     case 'setContextBudget': {

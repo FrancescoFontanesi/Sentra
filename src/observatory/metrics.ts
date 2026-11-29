@@ -252,6 +252,7 @@ export interface SubscriptionUsage {
   provider: ProviderId;
   scope: 'provider_account';
   freshness: QuotaFreshness;
+  disabled?: boolean;
   categories?: CodexQuotaCategory[];
   cached?: ClaudeCachedQuota;
   rateLimitStatus?: ClaudeRateLimitStatus;
@@ -278,6 +279,7 @@ export interface ObservatorySnapshot {
 export interface MetricsOptions {
   providerAvailable?: boolean;
   claudeQuotaStaleMs?: number;
+  subscriptionQuotaEnabled?: boolean;
   lastError?: string;
 }
 
@@ -1309,12 +1311,15 @@ export function computeProviderMetrics(
   const statusInfo = resolveStatus(provider, selection, state, primarySession, lastActivityAtMs, nowMs, opts);
 
   const burnRate = computeBurnRate(total, startedAtMs, nowMs);
-  const subscription = computeSubscriptionUsage(
-    provider,
-    state,
-    nowMs,
-    opts.claudeQuotaStaleMs ?? DEFAULT_CLAUDE_QUOTA_STALE_MS
-  );
+  const subscription: SubscriptionUsage =
+    opts.subscriptionQuotaEnabled === false
+      ? { provider, scope: 'provider_account', freshness: 'unavailable', disabled: true }
+      : computeSubscriptionUsage(
+          provider,
+          state,
+          nowMs,
+          opts.claudeQuotaStaleMs ?? DEFAULT_CLAUDE_QUOTA_STALE_MS
+        );
 
   return {
     provider,
@@ -1525,12 +1530,15 @@ export function updateTimeDependentMetrics(
     burnRate = { ...prev.burnRate, evaluatedAtMs: nowMs };
   }
 
-  const subscription = computeSubscriptionUsage(
-    prev.provider,
-    state,
-    nowMs,
-    opts.claudeQuotaStaleMs ?? DEFAULT_CLAUDE_QUOTA_STALE_MS
-  );
+  const subscription: SubscriptionUsage =
+    opts.subscriptionQuotaEnabled === false
+      ? { provider: prev.provider, scope: 'provider_account', freshness: 'unavailable', disabled: true }
+      : computeSubscriptionUsage(
+          prev.provider,
+          state,
+          nowMs,
+          opts.claudeQuotaStaleMs ?? DEFAULT_CLAUDE_QUOTA_STALE_MS
+        );
 
   const statusInfo = resolveStatus(
     prev.provider,
@@ -1665,6 +1673,7 @@ export function snapshotChangeSignature(
     ],
     sub: [
       sub.freshness,
+      sub.disabled,
       sub.cached?.fetchedAtMs,
       sub.cached?.isStale,
       sub.cached?.windows.map((w) => [w.windowId, w.usedPercent, w.resetPassedWithoutNewObservation]),

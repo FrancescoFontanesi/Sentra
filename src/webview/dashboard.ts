@@ -99,6 +99,10 @@ export class DashboardView {
       createButton('REFRESH', () => post({ type: 'refreshObservatory' }), {
         variant: 'bare',
         ariaLabel: 'Refresh observatory snapshot',
+      }),
+      createButton('SETTINGS', () => post({ type: 'openSettings' }), {
+        variant: 'bare',
+        ariaLabel: 'Open Sentra settings',
       })
     );
 

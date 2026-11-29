@@ -258,7 +258,7 @@ interface VersionCacheEntry {
  * update, and kills pending child processes on `dispose()`.
  */
 export class AntigravityQuotaPoller {
-  private readonly enabled: boolean;
+  private enabled: boolean;
   private readonly explicitExecutable?: string;
   private readonly launcherArgs: readonly string[];
   private readonly env: NodeJS.ProcessEnv;
@@ -293,6 +293,15 @@ export class AntigravityQuotaPoller {
 
   getLastError(): string | undefined {
     return this.lastError;
+  }
+
+  /** Enables or disables CLI quota polling live; disabling aborts any in-flight subprocess. */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled) {
+      this.activeAbort?.abort();
+      this.activeAbort = undefined;
+    }
   }
 
   /**

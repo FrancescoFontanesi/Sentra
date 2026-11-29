@@ -438,6 +438,26 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
       providers: ['codex', 'claude', 'antigravity'],
     });
 
+    // Global Subscription Quota toggle: disabling clears quota windows & suppresses quota_pressure alerts live.
+    obs.setSubscriptionQuotaEnabled(false);
+    await obs.refreshAll();
+    const disabledSnap = obs.getSnapshot();
+    const disabledMon = mon.getSnapshot();
+    for (const pid of ['codex', 'claude', 'antigravity'] as const) {
+      assert.equal(disabledSnap.providers[pid].subscription.disabled, true);
+      assert.equal(disabledMon.providers[pid].alerts.some((a) => a.ruleId === 'quota_pressure'), false);
+    }
+    const disabledSb = buildSidebarViewModel(disabledSnap, disabledMon, 'antigravity', 100_000);
+    assert.equal(disabledSb.subscription.disabled, true);
+    assert.equal(disabledSb.subscription.windows.length, 0);
+
+    // Re-enabling restores quota state cleanly.
+    obs.setSubscriptionQuotaEnabled(true);
+    await obs.refreshAll();
+    const reEnabledSnap = obs.getSnapshot();
+    assert.equal(reEnabledSnap.providers.antigravity.subscription.disabled, undefined);
+    assert.equal(reEnabledSnap.providers.antigravity.subscription.categories?.length, 2);
+
     mon.dispose();
     obs.dispose();
   } finally {

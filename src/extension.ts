@@ -63,7 +63,13 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
     return promise;
   };
 
-  const observatory = new UsageObservatory({ workspace: currentWorkspacePath() });
+  const readSubscriptionQuotaEnabled = (): boolean =>
+    vscode.workspace.getConfiguration('sentra').get<boolean>('subscriptionQuota.enabled', true);
+
+  const observatory = new UsageObservatory({
+    workspace: currentWorkspacePath(),
+    subscriptionQuotaEnabled: readSubscriptionQuotaEnabled(),
+  });
   const monitor = new PreventiveMonitor(observatory);
   const ui = new SentraUiController(context, {
     observatory: observatory.createHandle(),
@@ -109,12 +115,19 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
     ui.onWorkspaceChanged();
   });
 
+  const cfgListener = vscode.workspace.onDidChangeConfiguration((ev) => {
+    if (ev.affectsConfiguration('sentra.subscriptionQuota.enabled')) {
+      observatory.setSubscriptionQuotaEnabled(readSubscriptionQuotaEnabled());
+    }
+  });
+
   context.subscriptions.push(
     verifyCmd,
     auditCmd,
     openDashboardCmd,
     openAuditorCmd,
     wsListener,
+    cfgListener,
     {
       dispose: () => {
         inFlightAudits.clear();

@@ -77,11 +77,14 @@ export class SidebarView {
   private readonly rateDeltaInline: HTMLSpanElement;
   private readonly cachedEl: HTMLSpanElement;
 
+  private readonly quotaDiv: HTMLDivElement;
+  private readonly quotaSec: HTMLElement;
   private readonly quotaAside: HTMLSpanElement;
   private readonly quotaHost: HTMLDivElement;
   private readonly quotaRows = new Map<string, QuotaRow>();
 
   private readonly attnTag: HTMLElement;
+  private readonly attnIndexEl: HTMLElement | null;
   private readonly attnAside: HTMLSpanElement;
   private readonly attnList: HTMLUListElement;
   private readonly attnFoot: HTMLDivElement;
@@ -186,8 +189,10 @@ export class SidebarView {
     this.cachedEl = cached.value;
     rate.root.append(rateBig, this.rateSplitEl, this.rateDeltaEl, cached.row);
 
-    // 03 / Subscription quota — what is left, and when it resets
+    // 03 / Subscription quota — what is left, and when it resets (hidden when disabled in settings)
     const quota = section('03 / SUBSCRIPTION QUOTA');
+    this.quotaDiv = divider();
+    this.quotaSec = quota.root;
     this.quotaAside = quota.aside;
     this.quotaHost = el('div', 'sb-quota');
     quota.root.append(this.quotaHost);
@@ -195,6 +200,7 @@ export class SidebarView {
     // 04 / Attention required — named conditions, one line when there are none
     const attn = section('04 / ATTENTION REQUIRED');
     this.attnTag = attn.head.firstElementChild as HTMLElement;
+    this.attnIndexEl = this.attnTag.querySelector('b');
     this.attnAside = attn.aside;
     this.attnList = el('ul', 'sb-attn');
     this.attnLackEl = el('p', 'sb-text');
@@ -213,7 +219,7 @@ export class SidebarView {
       chartBox,
       divider(),
       rate.root,
-      divider(),
+      this.quotaDiv,
       quota.root,
       divider(),
       attn.root,
@@ -301,8 +307,11 @@ export class SidebarView {
       animated.push(node);
     };
 
+    let step = 0;
     secs.forEach((sec, i) => {
-      const delay = 45 + i * 55;
+      if (sec.hidden) return;
+      const delay = 45 + step * 55;
+      step += 1;
       add(divs[i], 'sb-intro-rule', Math.max(0, delay - 20));
       add(sec, 'sb-intro', delay);
       if (i === 0) add(chartBox, 'sb-intro', delay + 25);
@@ -437,6 +446,16 @@ export class SidebarView {
 
   private updateQuota(vm: SidebarViewModel): void {
     const sub = vm.subscription;
+    const disabled = Boolean(sub.disabled);
+    this.quotaDiv.hidden = disabled;
+    this.quotaSec.hidden = disabled;
+    if (this.attnIndexEl) this.attnIndexEl.textContent = disabled ? '03 /' : '04 /';
+    if (disabled) {
+      this.quotaRows.clear();
+      this.quotaHost.replaceChildren();
+      return;
+    }
+
     // Fresh observations need no stamp; a cached one says so (time in the tooltip).
     this.quotaAside.textContent = sub.freshness === 'cached' ? 'Cached' : '';
     this.quotaAside.title = sub.lastObservedAtMs !== undefined ? `Last observed ${fmtClock(sub.lastObservedAtMs)}` : '';

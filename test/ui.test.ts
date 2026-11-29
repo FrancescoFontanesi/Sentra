@@ -177,6 +177,7 @@ test('parseWebviewMessage enforces strict allowlist and rejects malformed/untrus
     type: 'openAuditReport',
     format: 'markdown',
   });
+  assert.deepEqual(parseWebviewMessage({ type: 'openSettings' }), { type: 'openSettings' });
   // 32K wheel grid: on-grid moves one step, off-grid snaps first, floor at 32K, unset starts from context
   assert.equal(stepContextBudget(256_000, null, 1), 288_000);
   assert.equal(stepContextBudget(256_000, null, -1), 224_000);

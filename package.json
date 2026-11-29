@@ -81,6 +81,11 @@
           "default": null,
           "minimum": 1000,
           "description": "Personal per-inference context token budget for Antigravity (e.g. 120000). Set to null to disable."
+        },
+        "sentra.subscriptionQuota.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Subscription Quota monitoring and display across Codex, Claude Code, and Antigravity (disabling also stops Antigravity CLI `/quota` polling)."
         }
       }
     }

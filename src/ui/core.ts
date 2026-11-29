@@ -44,6 +44,7 @@ export interface UiCoreDeps {
   runAudit: (options?: AuditOptions) => Promise<HarnessAuditReport>;
   openFormattedReport: (content: string, format: 'markdown' | 'json') => Promise<void>;
   openDashboardSurface: (view?: DashboardViewId) => void;
+  openSettings?: () => void;
   statusBar: StatusBarSink;
   getWorkspacePath: () => string | undefined;
   getContextBudgetTokens?: (provider: UiProviderId) => number | null;
@@ -272,6 +273,10 @@ export class SentraUiCore {
       }
       case 'refreshObservatory': {
         await this.deps.observatory.refresh();
+        break;
+      }
+      case 'openSettings': {
+        this.deps.openSettings?.();
         break;
       }
       case 'promptContextBudget': {

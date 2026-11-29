@@ -118,6 +118,9 @@ export class SentraUiController implements vscode.Disposable {
         await vscode.window.showTextDocument(doc, { preview: false });
       },
       openDashboardSurface: (view) => this.openDashboard(view),
+      openSettings: () => {
+        void vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.context.extension.id}`);
+      },
       statusBar: statusBarSink,
       getWorkspacePath: deps.getWorkspacePath,
       getContextBudgetTokens: readBudget,

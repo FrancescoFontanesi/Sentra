@@ -691,6 +691,7 @@ export function evaluateQuotaPressure(
 ): PreventiveAlert[] {
   const T = MONITORING_THRESHOLDS.quotaPressure;
   const sub = snap.subscription;
+  if (sub.disabled) return [];
   const alerts: PreventiveAlert[] = [];
 
   const evalWindow = (params: {

@@ -425,6 +425,7 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
   return {
     freshness: sub.freshness,
     freshnessLabel: FRESHNESS_LABELS[sub.freshness],
+    ...(sub.disabled ? { disabled: true } : {}),
     ...(lastObservedAtMs !== undefined ? { lastObservedAtMs } : {}),
     ...(ageMs !== undefined ? { ageMs } : {}),
     isCached,
@@ -940,6 +941,7 @@ export function sidebarViewModelSignature(vm: SidebarViewModel): string {
     br: [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio, vm.burnRate.alertSeverity],
     sub: [
       vm.subscription.freshness,
+      vm.subscription.disabled,
       vm.subscription.lastObservedAtMs,
       vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertSeverity]),
     ],
