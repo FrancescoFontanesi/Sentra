@@ -5,4 +5,4 @@ Indice generale della documentazione di Sentra organizzata per versione di rilas
 | Versione | Tipologia | Stato | Indice |
 |---|---|---|---|
 | `0.1.0` | Initial Release — Architecture Decision Records (ADR) | Released | [`docs/0.1.0/README.md`](0.1.0/README.md) |
-| `0.1.1` | Maintenance — Post-Fixes (PF) | Planned | [`docs/0.1.1/README.md`](0.1.1/README.md) |
+| `0.1.1` | Maintenance — Post-Fixes (PF) | Ready for Release | [`docs/0.1.1/README.md`](0.1.1/README.md) |

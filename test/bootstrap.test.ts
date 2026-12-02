@@ -34,7 +34,7 @@ const manifest = JSON.parse(
 test('manifest contains coherent bootstrap metadata and only approved runtime dependencies', () => {
   assert.equal(manifest.name, 'sentra');
   assert.equal(manifest.displayName, 'Sentra');
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.1.1');
   assert.equal(manifest.publisher, 'sentra-local');
   assert.equal(manifest.engines.vscode, '^1.101.0');
   assert.deepEqual(manifest.categories, ['Other']);

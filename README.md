@@ -8,7 +8,7 @@ Sentra is a VS Code extension that observes your active AI coding sessions direc
 
 ## Telemetry HUD (Sidebar)
 
-Switch between **Codex**, **Claude Code**, and **Antigravity** directly from the Activity Bar to inspect live context occupancy, personal context limits, 5-minute processing rate, subscription quota, and active preventive alerts.
+Sentra automatically detects locally available providers (**Codex**, **Claude Code**, and **Antigravity**) and lets you switch between them directly from the Activity Bar to inspect tracked session identity (workspace, status, model, and short session ID), live context usage, personal context limits, 5-minute processing rate, subscription quota, and active preventive alerts.
 
 <table>
   <tr>
@@ -33,7 +33,7 @@ Open the full Dashboard (`Sentra: Open Dashboard`) to analyze per-inference cont
 
 Six deterministic rules with hysteresis continuously evaluate each provider snapshot without LLM calls or guesswork:
 
-- **Context window nearly full** (`context_pressure`)
+- **Context window nearly full** (`context_pressure` — requires manual `sentra.contextCapacity.<provider>`; `not_evaluable` when unconfigured)
 - **Context growing quickly** (`context_growth`)
 - **Large context processed repeatedly** (`repeated_context_processing`)
 - **High inference count** (`agentic_intensity`)
@@ -80,10 +80,15 @@ Run an on-demand, read-only audit (`Sentra: Open Harness Auditor` or `Sentra: Ru
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
+| `sentra.contextCapacity.codex` | `integer \| null` | `null` | Manual context window capacity in tokens for Codex (`1000`–`10000000`; `null` leaves `context_pressure` as `not_evaluable`) |
+| `sentra.contextCapacity.claude` | `integer \| null` | `null` | Manual context window capacity in tokens for Claude Code (`1000`–`10000000`; `null` leaves `context_pressure` as `not_evaluable`) |
+| `sentra.contextCapacity.antigravity` | `integer \| null` | `null` | Manual context window capacity in tokens for Antigravity (`1000`–`10000000`; `null` leaves `context_pressure` as `not_evaluable`) |
 | `sentra.contextBudget.codex` | `number \| null` | `null` | Personal per-inference context token ceiling for Codex (min `1000`, `null` disables) |
 | `sentra.contextBudget.claude` | `number \| null` | `null` | Personal per-inference context token ceiling for Claude Code (min `1000`, `null` disables) |
 | `sentra.contextBudget.antigravity` | `number \| null` | `null` | Personal per-inference context token ceiling for Antigravity (min `1000`, `null` disables) |
 | `sentra.subscriptionQuota.enabled` | `boolean` | `true` | Enable Subscription Quota monitoring and display globally (disabling also stops Antigravity CLI `/quota` polling) |
+
+**Context Capacity vs. Context Budget:** `sentra.contextCapacity.*` and `sentra.contextBudget.*` are independent settings. Context Capacity defines the model's context window ceiling used exclusively to compute context occupancy and evaluate `context_pressure` (no automatic capacity detection or fallback is performed). Context Budget defines your personal per-inference token limit and is never capped or modified by Context Capacity. Both update live without restarting the extension.
 
 ---
 
@@ -94,7 +99,7 @@ Run an on-demand, read-only audit (`Sentra: Open Harness Auditor` or `Sentra: Ru
 - **In-Memory Session State:** Telemetry is scoped to the current/most recent session per provider with no background database or cloud telemetry.
 - **Minimal Dependencies:** Single runtime dependency (`smol-toml`).
 
-Documentation is organized by release version in [`docs/README.md`](docs/README.md) (initial release ADRs in [`docs/0.1.0/README.md`](docs/0.1.0/README.md)).
+Documentation is organized by release version in [`docs/README.md`](docs/README.md) (initial release ADRs in [`docs/0.1.0/README.md`](docs/0.1.0/README.md), maintenance post-fixes in [`docs/0.1.1/README.md`](docs/0.1.1/README.md), release history in [`CHANGELOG.md`](CHANGELOG.md)).
 
 ---
 

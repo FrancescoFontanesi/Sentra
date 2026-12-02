@@ -2,7 +2,7 @@
   "name": "sentra",
   "displayName": "Sentra",
   "description": "Local, passive telemetry, preventive monitoring, and read-only harness auditing for Codex, Claude Code, and Antigravity.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "SEE LICENSE IN LICENSE",
   "publisher": "sentra-local",
   "repository": {
