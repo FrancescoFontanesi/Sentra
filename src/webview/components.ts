@@ -4,11 +4,11 @@ import type { ProviderAlertSummary, UiProviderId } from '../ui/protocol.js';
 import { reducedMotion } from './motion.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const PROVIDERS: readonly { id: UiProviderId; name: string; label: string }[] = [
-  { id: 'codex', name: 'CODEX', label: 'Codex' },
-  { id: 'claude', name: 'CLAUDE CODE', label: 'Claude Code' },
-  { id: 'antigravity', name: 'ANTIGRAVITY', label: 'Antigravity' },
-];
+const PROVIDER_BY_ID: Record<UiProviderId, { id: UiProviderId; name: string; label: string }> = {
+  codex: { id: 'codex', name: 'CODEX', label: 'Codex' },
+  claude: { id: 'claude', name: 'CLAUDE CODE', label: 'Claude Code' },
+  antigravity: { id: 'antigravity', name: 'ANTIGRAVITY', label: 'Antigravity' },
+};
 
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -106,8 +106,12 @@ export class ProviderSelectorWidget {
   private readonly indexEl: HTMLSpanElement;
   private readonly nameBox: HTMLDivElement;
   private nameEl: HTMLSpanElement;
+  private readonly nextBtn: HTMLButtonElement;
+  private readonly track: HTMLDivElement;
   private readonly bar: HTMLElement;
+  private readonly foot: HTMLDivElement;
   private readonly nextEl: HTMLSpanElement;
+  private detected: UiProviderId[] = [];
   private selected: UiProviderId | null = null;
   private pendingDir: 1 | -1 = 1;
 
@@ -121,38 +125,40 @@ export class ProviderSelectorWidget {
 
     const main = el('div', 'si__main');
     this.nameBox = el('div', 'si__namebox');
-    this.nameEl = el('span', 'si__name', 'CODEX');
+    this.nameEl = el('span', 'si__name', 'DETECTING');
     this.nameBox.append(this.nameEl);
-    const next = el('button', 'si__next');
-    next.type = 'button';
-    next.setAttribute('aria-label', 'Next provider');
+    this.nextBtn = el('button', 'si__next');
+    this.nextBtn.type = 'button';
+    this.nextBtn.setAttribute('aria-label', 'Next provider');
     const chev = svgEl('svg', { viewBox: '0 0 32 24', width: 32, height: 24, 'aria-hidden': 'true' });
     chev.append(svgEl('path', { d: 'M4 4L12 12L4 20M18 4L26 12L18 20', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5 }));
-    next.append(chev);
-    main.append(this.nameBox, next);
+    this.nextBtn.append(chev);
+    main.append(this.nameBox, this.nextBtn);
 
-    const track = el('div', 'si__track');
-    track.setAttribute('aria-hidden', 'true');
+    this.track = el('div', 'si__track');
+    this.track.setAttribute('aria-hidden', 'true');
     this.bar = el('i', 'si__bar');
-    track.append(this.bar);
+    this.track.append(this.bar);
 
-    const foot = el('div', 'si__row');
+    this.foot = el('div', 'si__row');
     this.nextEl = el('span', 'si__meta');
-    foot.append(el('span', 'si__meta', 'Scroll to switch'), this.nextEl);
+    this.foot.append(el('span', 'si__meta', 'Scroll to switch'), this.nextEl);
 
-    this.element.append(top, main, track, foot);
+    this.element.append(top, main, this.track, this.foot);
 
     const cycle = (dir: 1 | -1) => {
-      const idx = Math.max(0, PROVIDERS.findIndex((p) => p.id === this.selected));
+      if (this.detected.length < 2) return;
+      const idx = Math.max(0, this.detected.findIndex((id) => id === this.selected));
       this.pendingDir = dir;
-      onSelect(PROVIDERS[(idx + dir + PROVIDERS.length) % PROVIDERS.length]!.id);
+      onSelect(this.detected[(idx + dir + this.detected.length) % this.detected.length]!);
     };
-    next.addEventListener('click', (ev) => {
+    this.nextBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       cycle(1);
     });
     this.nameBox.addEventListener('click', () => cycle(1));
     this.element.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (this.detected.length < 2) return;
       const dir = ev.key === 'ArrowRight' || ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 0;
       if (!dir) return;
       ev.preventDefault();
@@ -163,6 +169,7 @@ export class ProviderSelectorWidget {
     this.element.addEventListener(
       'wheel',
       (ev: WheelEvent) => {
+        if (this.detected.length < 2) return;
         const d = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
         if (Math.abs(d) < 12) return;
         ev.preventDefault();
@@ -203,11 +210,35 @@ export class ProviderSelectorWidget {
     });
   }
 
-  update(selected: UiProviderId, otherAlerts: ProviderAlertSummary): void {
-    const idx = Math.max(0, PROVIDERS.findIndex((p) => p.id === selected));
-    const cur = PROVIDERS[idx]!;
-    const other = PROVIDERS[(idx + 1) % PROVIDERS.length]!;
+  update(
+    selected: UiProviderId | null,
+    detected: readonly UiProviderId[],
+    otherAlerts: ProviderAlertSummary | null,
+    initializing = false
+  ): void {
+    this.detected = [...detected];
     const pad = (n: number) => String(n).padStart(2, '0');
+
+    if (detected.length === 0 || selected === null) {
+      for (const stale of this.nameBox.querySelectorAll('.si__name--out')) stale.remove();
+      this.element.tabIndex = -1;
+      this.element.classList.add('si--static');
+      this.indexEl.textContent = initializing ? 'INIT' : '00 / 00';
+      this.nameEl.textContent = initializing ? 'DETECTING' : 'NO PROVIDERS';
+      this.nextBtn.hidden = true;
+      this.track.hidden = true;
+      this.foot.hidden = true;
+      this.selected = null;
+      this.pendingDir = 1;
+      this.element.setAttribute(
+        'aria-label',
+        initializing ? 'Detecting local AI providers' : 'No supported AI providers detected on this machine'
+      );
+      return;
+    }
+
+    const idx = Math.max(0, detected.indexOf(selected));
+    const cur = PROVIDER_BY_ID[detected[idx]!]!;
 
     if (this.selected === null) {
       this.nameEl.textContent = cur.name;
@@ -217,14 +248,34 @@ export class ProviderSelectorWidget {
     this.pendingDir = 1;
     this.selected = selected;
 
-    this.indexEl.textContent = `${pad(idx + 1)} / ${pad(PROVIDERS.length)}`;
+    if (detected.length === 1) {
+      this.element.tabIndex = -1;
+      this.element.classList.add('si--static');
+      this.indexEl.textContent = '01 / 01';
+      this.nextBtn.hidden = true;
+      this.track.hidden = true;
+      this.foot.hidden = true;
+      this.element.setAttribute('aria-label', `Selected provider: ${cur.label}, 1 of 1.`);
+      return;
+    }
+
+    this.element.tabIndex = 0;
+    this.element.classList.remove('si--static');
+    this.element.style.setProperty('--si-count', String(detected.length));
+    this.nextBtn.hidden = false;
+    this.track.hidden = false;
+    this.foot.hidden = false;
+
+    const other = PROVIDER_BY_ID[detected[(idx + 1) % detected.length]!]!;
+    this.indexEl.textContent = `${pad(idx + 1)} / ${pad(detected.length)}`;
     this.bar.style.transform = `translateX(${idx * 100}%)`;
-    const n = otherAlerts.activeCritical + otherAlerts.activeWarning;
-    this.nextEl.className = otherAlerts.activeCritical > 0 ? 'si__meta crit-ink' : 'si__meta';
-    this.nextEl.textContent = `Next / ${SI_CODES[other.id]}${n > 0 ? ` ${otherAlerts.activeCritical > 0 ? '×' : '▲'}${n}` : ''}`;
+    const n = otherAlerts ? otherAlerts.activeCritical + otherAlerts.activeWarning : 0;
+    const crit = (otherAlerts?.activeCritical ?? 0) > 0;
+    this.nextEl.className = crit ? 'si__meta crit-ink' : 'si__meta';
+    this.nextEl.textContent = `Next / ${SI_CODES[other.id]}${n > 0 ? ` ${crit ? '×' : '▲'}${n}` : ''}`;
     this.element.setAttribute(
       'aria-label',
-      `Selected provider: ${cur.label}, ${idx + 1} of ${PROVIDERS.length}. Arrow keys or scroll switch to ${other.label}` +
+      `Selected provider: ${cur.label}, ${idx + 1} of ${detected.length}. Arrow keys or scroll switch to ${other.label}` +
         (n > 0 ? `, which has ${n} condition${n === 1 ? '' : 's'} to review` : '')
     );
   }

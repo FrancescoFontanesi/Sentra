@@ -1260,6 +1260,17 @@ export class ProviderSessionMonitor {
     this.workspace = workspace;
   }
 
+  /** Clears all in-memory session, cursor, cache, and quota state when the provider is removed. */
+  reset(): void {
+    this.state = createEmptyState();
+    this.cursors = new SourceCursorStore();
+    this.currentSelection = undefined;
+    this.codexHeaderCache.clear();
+    this.tailActivityCache.clear();
+    this.antigravityDbCursors.clear();
+    this.antigravityTurnState.clear();
+  }
+
   /** Reconciles external account-scoped quota observations (e.g. Antigravity CLI `/quota`). */
   reconcileExternalObservations(observations: ReadonlyArray<ObservationEnvelope<JsonObject>>): ReconcileSummary {
     return reconcileObservations(this.state, undefined, observations);

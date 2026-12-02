@@ -42,9 +42,20 @@ const PROVIDER_META: Record<UiProviderId, { label: string; short: string }> = {
   antigravity: { label: 'Antigravity', short: 'AGY' },
 };
 
-function nextProviderInCycle(selected: UiProviderId): UiProviderId {
-  const idx = PROVIDER_ORDER.indexOf(selected);
-  return PROVIDER_ORDER[(idx + 1) % PROVIDER_ORDER.length]!;
+function nextProviderInCycle(
+  selected: UiProviderId,
+  detected: readonly UiProviderId[]
+): UiProviderId | null {
+  if (detected.length < 2) return null;
+  const idx = detected.indexOf(selected);
+  return idx >= 0 ? detected[(idx + 1) % detected.length]! : detected[0]!;
+}
+
+function isObservatoryInitializing(obs: ObservatorySnapshot): boolean {
+  return (
+    obs.detectedProviders.length === 0 &&
+    PROVIDER_ORDER.some((p) => obs.providers[p].identity.status === 'initializing')
+  );
 }
 
 const RULE_LABELS: Record<string, string> = {
@@ -592,12 +603,36 @@ export function downsampleContextSeries(
 export function buildSidebarViewModel(
   obs: ObservatorySnapshot,
   mon: MonitoringSnapshot,
-  selectedProvider: UiProviderId,
+  selectedProvider: UiProviderId | null,
   contextBudgetTokens?: number | null
 ): SidebarViewModel {
-  const otherProvider: UiProviderId = nextProviderInCycle(selectedProvider);
-  const snap = obs.providers[selectedProvider];
-  const provMon = mon.providers[selectedProvider];
+  const detected = [...obs.detectedProviders];
+  const initializing = isObservatoryInitializing(obs);
+  const effectiveSelected =
+    selectedProvider && detected.includes(selectedProvider) ? selectedProvider : (detected[0] ?? null);
+
+  if (!effectiveSelected) {
+    return {
+      updatedAtMs: Math.max(obs.updatedAtMs, mon.updatedAtMs),
+      initializing,
+      detectedProviders: detected,
+      selectedProvider: null,
+      otherProviderAlerts: null,
+      identity: null,
+      coverage: null,
+      activeAlerts: [],
+      notEvaluableCount: 0,
+      context: null,
+      burnRate: null,
+      subscription: null,
+      series: null,
+      lastTurn: null,
+    };
+  }
+
+  const otherProvider = nextProviderInCycle(effectiveSelected, detected);
+  const snap = obs.providers[effectiveSelected];
+  const provMon = mon.providers[effectiveSelected];
   const projectedAlerts = sortAlerts(provMon.alerts.map(projectAlert));
   const activeAlerts = projectedAlerts.filter((a) => a.state === 'active');
   const notEvaluableCount = projectedAlerts.filter((a) => a.state === 'not_evaluable').length;
@@ -605,8 +640,10 @@ export function buildSidebarViewModel(
 
   return {
     updatedAtMs: Math.max(snap.updatedAtMs, provMon.updatedAtMs),
-    selectedProvider,
-    otherProviderAlerts: summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]),
+    initializing: false,
+    detectedProviders: detected,
+    selectedProvider: effectiveSelected,
+    otherProviderAlerts: otherProvider ? summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]) : null,
     identity: projectIdentity(snap, obs.workspace),
     coverage: projectCoverage(snap),
     activeAlerts,
@@ -636,21 +673,45 @@ export function buildSidebarViewModel(
 export function buildDashboardViewModel(
   obs: ObservatorySnapshot,
   mon: MonitoringSnapshot,
-  selectedProvider: UiProviderId,
+  selectedProvider: UiProviderId | null,
   activeView: DashboardViewId,
   auditState: AuditUiState,
   contextBudgetTokens?: number | null
 ): DashboardViewModel {
-  const otherProvider: UiProviderId = nextProviderInCycle(selectedProvider);
-  const snap = obs.providers[selectedProvider];
-  const provMon = mon.providers[selectedProvider];
+  const detected = [...obs.detectedProviders];
+  const initializing = isObservatoryInitializing(obs);
+  const effectiveSelected =
+    selectedProvider && detected.includes(selectedProvider) ? selectedProvider : (detected[0] ?? null);
+
+  if (!effectiveSelected) {
+    return {
+      updatedAtMs: Math.max(obs.updatedAtMs, mon.updatedAtMs),
+      initializing,
+      activeView,
+      detectedProviders: detected,
+      selectedProvider: null,
+      otherProviderAlerts: null,
+      identity: null,
+      coverage: null,
+      alerts: [],
+      context: null,
+      series: null,
+      audit: auditState,
+    };
+  }
+
+  const otherProvider = nextProviderInCycle(effectiveSelected, detected);
+  const snap = obs.providers[effectiveSelected];
+  const provMon = mon.providers[effectiveSelected];
   const alerts = sortAlerts(provMon.alerts.map(projectAlert));
 
   return {
     updatedAtMs: Math.max(snap.updatedAtMs, provMon.updatedAtMs),
+    initializing: false,
     activeView,
-    selectedProvider,
-    otherProviderAlerts: summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]),
+    detectedProviders: detected,
+    selectedProvider: effectiveSelected,
+    otherProviderAlerts: otherProvider ? summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]) : null,
     identity: projectIdentity(snap, obs.workspace),
     coverage: projectCoverage(snap),
     alerts,
@@ -815,7 +876,23 @@ export interface StatusBarState {
  * Never claims unverified runtime activity and never uses color for warnings.
  */
 export function buildStatusBarState(obs: ObservatorySnapshot, mon: MonitoringSnapshot): StatusBarState {
-  const providers: readonly UiProviderId[] = PROVIDER_ORDER;
+  if (isObservatoryInitializing(obs)) {
+    return {
+      text: 'SENTRA · INIT',
+      tooltip: 'Sentra — Initializing local provider discovery (Click to open Sidebar)',
+      isCritical: false,
+    };
+  }
+
+  const providers: readonly UiProviderId[] = obs.detectedProviders;
+  if (providers.length === 0) {
+    return {
+      text: 'SENTRA · — NO PROVIDERS',
+      tooltip: 'Sentra — No supported AI providers detected on this machine (Click to open Sidebar)',
+      isCritical: false,
+    };
+  }
+
   let totalCrit = 0;
   let totalWarn = 0;
   let totalNotEval = 0;
@@ -909,42 +986,52 @@ export function buildStatusBarState(obs: ObservatorySnapshot, mon: MonitoringSna
 /** Compact signature for Sidebar IPC deduplication (ignores pure wall-clock `updatedAtMs`/`ageMs`). */
 export function sidebarViewModelSignature(vm: SidebarViewModel): string {
   return JSON.stringify({
+    init: vm.initializing,
+    det: vm.detectedProviders,
     p: vm.selectedProvider,
     o: vm.otherProviderAlerts,
-    id: [
-      vm.identity.status,
-      vm.identity.sessionId,
-      vm.identity.currentModel,
-      vm.identity.ambiguous,
-      vm.identity.candidateCount,
-      vm.identity.lastError,
-      vm.identity.workspace,
-      vm.identity.workspaceMatch,
-      vm.identity.isHistoricalSession,
-    ],
-    cov: [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.notes.length],
+    id: vm.identity
+      ? [
+          vm.identity.status,
+          vm.identity.sessionId,
+          vm.identity.currentModel,
+          vm.identity.ambiguous,
+          vm.identity.candidateCount,
+          vm.identity.lastError,
+          vm.identity.workspace,
+          vm.identity.workspaceMatch,
+          vm.identity.isHistoricalSession,
+        ]
+      : null,
+    cov: vm.coverage ? [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.notes.length] : null,
     al: vm.activeAlerts.map((a) => [a.id, a.severity, a.observedDisplay, a.turnPhase, a.summary]),
     ne: vm.notEvaluableCount,
-    ctx: [
-      vm.context.currentTokens,
-      vm.context.windowTokens,
-      vm.context.occupancyPercent,
-      vm.context.budget.budgetTokens,
-      vm.context.budget.overBudget,
-      vm.context.budget.cumulativeExcessTokens,
-      vm.context.budget.theoreticalInputReductionPercent,
-      vm.context.budget.coverage,
-      vm.context.isFromLatestInference,
-      vm.context.alertSeverity,
-    ],
-    ser: [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length],
-    br: [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio, vm.burnRate.alertSeverity],
-    sub: [
-      vm.subscription.freshness,
-      vm.subscription.disabled,
-      vm.subscription.lastObservedAtMs,
-      vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertSeverity]),
-    ],
+    ctx: vm.context
+      ? [
+          vm.context.currentTokens,
+          vm.context.windowTokens,
+          vm.context.occupancyPercent,
+          vm.context.budget.budgetTokens,
+          vm.context.budget.overBudget,
+          vm.context.budget.cumulativeExcessTokens,
+          vm.context.budget.theoreticalInputReductionPercent,
+          vm.context.budget.coverage,
+          vm.context.isFromLatestInference,
+          vm.context.alertSeverity,
+        ]
+      : null,
+    ser: vm.series ? [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length] : null,
+    br: vm.burnRate
+      ? [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio, vm.burnRate.alertSeverity]
+      : null,
+    sub: vm.subscription
+      ? [
+          vm.subscription.freshness,
+          vm.subscription.disabled,
+          vm.subscription.lastObservedAtMs,
+          vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertSeverity]),
+        ]
+      : null,
     lt: vm.lastTurn,
   });
 }
@@ -952,36 +1039,44 @@ export function sidebarViewModelSignature(vm: SidebarViewModel): string {
 /** Compact signature for Dashboard IPC deduplication (avoids serializing raw canonical collections). */
 export function dashboardViewModelSignature(vm: DashboardViewModel): string {
   return JSON.stringify({
+    init: vm.initializing,
+    det: vm.detectedProviders,
     v: vm.activeView,
     p: vm.selectedProvider,
     o: vm.otherProviderAlerts,
-    id: [
-      vm.identity.status,
-      vm.identity.sessionId,
-      vm.identity.currentModel,
-      vm.identity.runtimePid,
-      vm.identity.runtimeStatus,
-      vm.identity.ambiguous,
-      vm.identity.candidateCount,
-      vm.identity.lastError,
-      vm.identity.workspace,
-      vm.identity.workspaceMatch,
-      vm.identity.isHistoricalSession,
-    ],
-    cov: [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.inferencesWithConflicts, vm.coverage.hasSnapshotDiscrepancy],
+    id: vm.identity
+      ? [
+          vm.identity.status,
+          vm.identity.sessionId,
+          vm.identity.currentModel,
+          vm.identity.runtimePid,
+          vm.identity.runtimeStatus,
+          vm.identity.ambiguous,
+          vm.identity.candidateCount,
+          vm.identity.lastError,
+          vm.identity.workspace,
+          vm.identity.workspaceMatch,
+          vm.identity.isHistoricalSession,
+        ]
+      : null,
+    cov: vm.coverage
+      ? [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.inferencesWithConflicts, vm.coverage.hasSnapshotDiscrepancy]
+      : null,
     al: vm.alerts.map((a) => [a.id, a.state, a.severity, a.observedDisplay, a.turnPhase, a.coverageStatus, a.coverageReason]),
-    ctx: [
-      vm.context.currentTokens,
-      vm.context.windowTokens,
-      vm.context.occupancyPercent,
-      vm.context.budget.budgetTokens,
-      vm.context.budget.overBudget,
-      vm.context.budget.cumulativeExcessTokens,
-      vm.context.budget.theoreticalInputReductionPercent,
-      vm.context.budget.coverage,
-      vm.context.isFromLatestInference,
-    ],
-    ser: [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length],
+    ctx: vm.context
+      ? [
+          vm.context.currentTokens,
+          vm.context.windowTokens,
+          vm.context.occupancyPercent,
+          vm.context.budget.budgetTokens,
+          vm.context.budget.overBudget,
+          vm.context.budget.cumulativeExcessTokens,
+          vm.context.budget.theoreticalInputReductionPercent,
+          vm.context.budget.coverage,
+          vm.context.isFromLatestInference,
+        ]
+      : null,
+    ser: vm.series ? [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length] : null,
     aud:
       vm.audit.status === 'completed'
         ? ['completed', vm.audit.summary.auditedAt, vm.audit.summary.durationMs]

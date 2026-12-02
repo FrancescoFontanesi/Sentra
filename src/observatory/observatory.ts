@@ -28,6 +28,9 @@ import {
 } from './metrics.js';
 
 export const DEFAULT_REFRESH_INTERVAL_MS = 3_000;
+export const PROVIDER_ABSENCE_HYSTERESIS_CYCLES = 3;
+
+export type ProviderPresenceProbe = 'present' | 'absent' | 'error';
 
 export type ObservatoryListener = (snapshot: ObservatorySnapshot) => void;
 
@@ -49,6 +52,19 @@ export interface UsageObservatoryOptions {
   antigravity?: AntigravityDiscoveryOptions & { quota?: AntigravityQuotaCliOptions };
   /** Test seam to inject custom monitors without mocking filesystem/OS state. */
   monitors?: Partial<Record<ProviderId, ProviderSessionMonitor>>;
+  /** Test seam to simulate async filesystem probe results (including transient I/O errors). */
+  probePresence?: (provider: ProviderId) => Promise<ProviderPresenceProbe>;
+}
+
+async function probePath(targetPath: string): Promise<ProviderPresenceProbe> {
+  try {
+    await fs.promises.stat(targetPath);
+    return 'present';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent';
+    return 'error';
+  }
 }
 
 function sameSelectionMeta(a?: SessionSelection, b?: SessionSelection): boolean {
@@ -84,6 +100,19 @@ export class UsageObservatory {
   private readonly signatures: Record<ProviderId, string>;
   private readonly lastSelections: Partial<Record<ProviderId, SessionSelection>> = {};
   private readonly inFlight: Partial<Record<ProviderId, Promise<void>>> = {};
+  private readonly detectedState: Record<ProviderId, boolean> = {
+    codex: false,
+    claude: false,
+    antigravity: false,
+  };
+  private readonly consecutiveAbsences: Record<ProviderId, number> = {
+    codex: 0,
+    claude: 0,
+    antigravity: 0,
+  };
+  private readonly hasCustomMonitor: Record<ProviderId, boolean>;
+  private readonly customProbe?: (provider: ProviderId) => Promise<ProviderPresenceProbe>;
+  private lastDetectedKey = '';
   private readonly listeners = new Set<ObservatoryListener>();
   private readonly nowMs: () => number;
   private readonly refreshIntervalMs: number;
@@ -110,6 +139,12 @@ export class UsageObservatory {
     this.codexOpts = options.codex ?? {};
     this.claudeOpts = options.claude ?? {};
     this.agyOpts = options.antigravity ?? {};
+    this.customProbe = options.probePresence;
+    this.hasCustomMonitor = {
+      codex: options.monitors?.codex !== undefined,
+      claude: options.monitors?.claude !== undefined,
+      antigravity: options.monitors?.antigravity !== undefined,
+    };
     this.subscriptionQuotaEnabled = options.subscriptionQuotaEnabled ?? true;
     this.agyQuotaPoller = new AntigravityQuotaPoller({
       ...this.agyOpts.quota,
@@ -175,12 +210,17 @@ export class UsageObservatory {
     return {
       updatedAtMs: this.updatedAtMs,
       ...(this.workspace !== undefined ? { workspace: this.workspace } : {}),
+      detectedProviders: this.detectedProviders(),
       providers: {
         codex: this.snapshots.codex,
         claude: this.snapshots.claude,
         antigravity: this.snapshots.antigravity,
       },
     };
+  }
+
+  private detectedProviders(): ProviderId[] {
+    return ALL_PROVIDERS.filter((p) => this.detectedState[p]);
   }
 
   getProviderSnapshot(provider: ProviderId): ProviderObservatorySnapshot {
@@ -256,16 +296,22 @@ export class UsageObservatory {
     this.listeners.clear();
   }
 
-  private isProviderAvailable(provider: ProviderId): boolean {
-    if (provider === 'codex') {
-      return fs.existsSync(resolveCodexHome(this.codexOpts));
-    }
-    if (provider === 'antigravity') {
-      const { roots, configDir } = resolveAntigravityPaths(this.agyOpts);
-      return roots.some((r) => fs.existsSync(r)) || fs.existsSync(configDir);
-    }
-    const { configDir, claudeJsonPath } = resolveClaudePaths(this.claudeOpts);
-    return fs.existsSync(configDir) || fs.existsSync(claudeJsonPath);
+  private async probeProviderPresence(provider: ProviderId): Promise<ProviderPresenceProbe> {
+    if (this.customProbe) return this.customProbe(provider);
+    const paths =
+      provider === 'codex'
+        ? [resolveCodexHome(this.codexOpts)]
+        : provider === 'antigravity'
+          // OQ1: Exclude shared ~/.gemini/config from Antigravity detection to prevent false positives.
+          ? resolveAntigravityPaths(this.agyOpts).roots
+          : (() => {
+              const { configDir, claudeJsonPath } = resolveClaudePaths(this.claudeOpts);
+              return [configDir, claudeJsonPath];
+            })();
+    const results = await Promise.all(paths.map((p) => probePath(p)));
+    if (results.includes('present')) return 'present';
+    if (results.includes('error')) return 'error';
+    return 'absent';
   }
 
   private ingestAntigravityQuotaIfNew(res: AntigravityQuotaReadResult | undefined): boolean {
@@ -295,12 +341,85 @@ export class UsageObservatory {
     return true;
   }
 
+  private emptySelection(provider: ProviderId): SessionSelection {
+    return { provider, reason: 'none', ambiguous: false, candidates: [], sources: [] };
+  }
+
+  private publishUnavailable(provider: ProviderId, nowMs: number): void {
+    const unavailSnap = computeProviderMetrics(
+      provider,
+      this.monitors[provider].currentState,
+      this.emptySelection(provider),
+      nowMs,
+      {
+        providerAvailable: false,
+        claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+        subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+      }
+    );
+    this.publishIfChanged(provider, unavailSnap, nowMs);
+  }
+
+  /**
+   * Records a confirmed absence (`ENOENT`/`ENOTDIR`). Returns `false` while inside the 3-cycle
+   * hysteresis window for a previously detected provider; returns `true` once absence is confirmed
+   * (resetting monitor state on removal so no stale metrics/quota survive re-appearance).
+   */
+  private confirmAbsence(provider: ProviderId): boolean {
+    if (!this.detectedState[provider]) return true;
+    this.consecutiveAbsences[provider] += 1;
+    if (this.consecutiveAbsences[provider] < PROVIDER_ABSENCE_HYSTERESIS_CYCLES) {
+      return false;
+    }
+    this.detectedState[provider] = false;
+    this.consecutiveAbsences[provider] = 0;
+    delete this.lastSelections[provider];
+    this.monitors[provider].reset();
+    if (provider === 'antigravity') this.lastIngestedAgyQuotaAtMs = -Infinity;
+    return true;
+  }
+
   private async executeProviderRefresh(provider: ProviderId): Promise<void> {
     const monitor = this.monitors[provider];
     // Re-run cleanly inside the same in-flight promise if workspace changes mid-refresh.
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (this.disposed) return;
       const startWsVersion = this.workspaceVersion;
+      const probe = await this.probeProviderPresence(provider);
+      if (this.disposed) return;
+      if (this.workspaceVersion !== startWsVersion) continue;
+
+      // Transient filesystem/permission error: never add an undetected provider, never drop a detected one.
+      if (probe === 'error') {
+        this.consecutiveAbsences[provider] = 0;
+        const now = this.nowMs();
+        if (this.detectedState[provider]) {
+          const prevSel = this.lastSelections[provider] ?? this.emptySelection(provider);
+          const errSnap = computeProviderMetrics(provider, monitor.currentState, prevSel, now, {
+            providerAvailable: true,
+            claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+            subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+            lastError: 'Provider directory temporarily inaccessible.',
+          });
+          this.publishIfChanged(provider, errSnap, now);
+        } else {
+          this.publishUnavailable(provider, now);
+        }
+        return;
+      }
+
+      // Confirmed absence on all roots (and no injected custom monitor): apply 3-cycle hysteresis if previously detected.
+      if (probe === 'absent' && !this.hasCustomMonitor[provider]) {
+        if (!this.confirmAbsence(provider)) return;
+        this.publishUnavailable(provider, this.nowMs());
+        return;
+      }
+
+      if (probe === 'present') {
+        this.consecutiveAbsences[provider] = 0;
+        this.detectedState[provider] = true;
+      }
+
       let res: SessionRefreshResult;
 
       try {
@@ -308,16 +427,11 @@ export class UsageObservatory {
       } catch (err) {
         if (this.disposed) return;
         if (this.workspaceVersion !== startWsVersion) continue;
+        this.consecutiveAbsences[provider] = 0;
         const now = this.nowMs();
-        const prevSel = this.lastSelections[provider] ?? {
-          provider,
-          reason: 'none' as const,
-          ambiguous: false,
-          candidates: [],
-          sources: [],
-        };
+        const prevSel = this.lastSelections[provider] ?? this.emptySelection(provider);
         const errSnap = computeProviderMetrics(provider, monitor.currentState, prevSel, now, {
-          providerAvailable: true,
+          providerAvailable: this.detectedState[provider],
           claudeQuotaStaleMs: this.claudeQuotaStaleMs,
           subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
           lastError: sanitizeErrorMessage(err),
@@ -330,13 +444,19 @@ export class UsageObservatory {
       if (this.workspaceVersion !== startWsVersion) continue;
 
       const now = this.nowMs();
-      const providerAvailable = res.selection.sessionId !== undefined || this.isProviderAvailable(provider);
+      if (res.selection.sessionId !== undefined) {
+        this.consecutiveAbsences[provider] = 0;
+        this.detectedState[provider] = true;
+      } else if (probe === 'absent') {
+        if (!this.confirmAbsence(provider)) return;
+      }
+      const providerAvailable = this.detectedState[provider];
       let quotaIngested = false;
       if (provider === 'antigravity' && providerAvailable && this.subscriptionQuotaEnabled) {
         quotaIngested = this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest());
         // Non-blocking background CLI poll gated by 5-minute TTL + error backoff.
         void this.agyQuotaPoller.maybePoll(() => {
-          if (this.disposed || !this.subscriptionQuotaEnabled) return;
+          if (this.disposed || !this.subscriptionQuotaEnabled || !this.detectedState.antigravity) return;
           if (this.ingestAntigravityQuotaIfNew(this.agyQuotaPoller.getLatest())) {
             const qNow = this.nowMs();
             const sel = this.lastSelections.antigravity ?? res.selection;
@@ -384,9 +504,11 @@ export class UsageObservatory {
     nowMs: number
   ): void {
     const nextSig = snapshotChangeSignature(nextSnap, this.claudeQuotaStaleMs);
-    const changed = nextSig !== this.signatures[provider];
+    const nextDetectedKey = this.detectedProviders().join(',');
+    const changed = nextSig !== this.signatures[provider] || nextDetectedKey !== this.lastDetectedKey;
     this.snapshots[provider] = nextSnap;
     this.signatures[provider] = nextSig;
+    this.lastDetectedKey = nextDetectedKey;
 
     if (!changed) return;
     this.updatedAtMs = nowMs;

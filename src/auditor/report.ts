@@ -139,7 +139,11 @@ function formatBytes(n?: number): string {
 }
 
 function providerDisplayName(providerId: ProviderId): string {
-  return providerId === 'codex' ? 'Codex' : 'Claude Code';
+  return providerId === 'codex'
+    ? 'Codex'
+    : providerId === 'antigravity'
+      ? 'Antigravity'
+      : 'Claude Code';
 }
 
 function formatAttribution(attr: { kind: string; mcpServer?: string; plugin?: string; skill?: string }): string {

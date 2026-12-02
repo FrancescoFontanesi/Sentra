@@ -41,12 +41,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     const vm = msg.payload as SidebarViewModel;
     // Wait for the first real snapshot before mounting so the sidebar never flashes an empty
     // placeholder view and snaps to live data once the initial observatory refresh completes.
-    if (!sidebarView && vm.identity.status === 'initializing') return;
+    if (!sidebarView && (vm.initializing || vm.identity?.status === 'initializing')) return;
     if (!sidebarView) sidebarView = new SidebarView(root, post);
     sidebarView.update(vm);
   } else if (msg.type === 'dashboardState' && surface === 'dashboard') {
     latestDashboard = msg.payload;
-    if (!dashboardView && latestDashboard.identity.status === 'initializing') return;
+    if (!dashboardView && (latestDashboard.initializing || latestDashboard.identity?.status === 'initializing')) return;
     if (!dashboardView) dashboardView = new DashboardView(root, post);
     dashboardView.update(latestDashboard);
   }

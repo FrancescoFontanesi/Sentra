@@ -16,7 +16,7 @@ I singoli documenti `PF-XXX` verranno creati durante le rispettive fasi di **Pro
 
 | ID | Titolo | Stato |
 |---|---|---|
-| PF-001 | Dynamic Provider Discovery | Planned |
+| [PF-001](PF-001-dynamic-provider-discovery.md) | Dynamic Provider Discovery | Closed |
 | PF-002 | Tracked Session Identity | Planned |
 | PF-003 | Claude Session Selection Stability | Planned |
 | PF-004 | Manual Context Capacity | Planned |

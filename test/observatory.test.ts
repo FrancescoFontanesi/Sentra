@@ -215,3 +215,114 @@ test('UsageObservatory prevents concurrent refreshes on same provider, isolates 
   await inFlight;
   assert.equal(postDisposeEvents, eventsAtDispose);
 });
+
+test('PF-001: dynamic provider discovery enforces OQ1, distinguishes 4 states, applies 3-cycle absence hysteresis, and detects live install/removal', async () => {
+  const root = tmpDir('sentra-pf001-');
+  const codexHome = path.join(root, '.codex');
+  const claudeConfig = path.join(root, '.claude');
+  const claudeJson = path.join(root, '.claude.json');
+  const agyDir = path.join(root, '.gemini', 'antigravity');
+  const agyCliDir = path.join(root, '.gemini', 'antigravity-cli');
+  const sharedGeminiCfg = path.join(root, '.gemini', 'config');
+  let clockMs = Date.parse('2026-12-01T10:00:00Z');
+
+  try {
+    // OQ1: Shared ~/.gemini/config alone MUST NOT trigger Antigravity detection -> 0 providers detected.
+    fs.mkdirSync(sharedGeminiCfg, { recursive: true });
+    const obs0 = new UsageObservatory({
+      refreshIntervalMs: 0,
+      nowMs: () => clockMs,
+      codex: { codexHome },
+      claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
+      antigravity: { agyDir, agyCliDir, configDir: sharedGeminiCfg, quota: { enabled: false } },
+    });
+    const s0 = await obs0.refreshAll();
+    assert.deepEqual(s0.detectedProviders, []);
+    assert.equal(s0.providers.codex.identity.status, 'unavailable');
+    assert.equal(s0.providers.claude.identity.status, 'unavailable');
+    assert.equal(s0.providers.antigravity.identity.status, 'unavailable');
+
+    // Live installation: Antigravity root appears without sessions -> detected without sessions (`no_session`).
+    fs.mkdirSync(agyDir, { recursive: true });
+    clockMs += 3_000;
+    const s1 = await obs0.refreshAll();
+    assert.deepEqual(s1.detectedProviders, ['antigravity']);
+    assert.equal(s1.providers.antigravity.identity.status, 'no_session');
+
+    // Live installation of Codex (with session) and Claude (without sessions) -> canonical order codex -> claude -> antigravity.
+    writeWithMtime(
+      path.join(codexHome, 'sessions', '2026', '12', '01', 'rollout-s1.jsonl'),
+      '{"timestamp":"2026-12-01T09:59:00Z","type":"session_meta","payload":{"id":"s1","session_id":"s1","cwd":"F:\\\\Work\\\\Sentra"}}\n' +
+      '{"timestamp":"2026-12-01T09:59:30Z","type":"token_usage_record","payload":{"session_id":"s1","response_id":"r1","usage":{"input_tokens":500,"output_tokens":50,"total_tokens":550}}}\n',
+      clockMs
+    );
+    fs.mkdirSync(claudeConfig, { recursive: true });
+    clockMs += 3_000;
+    const s3 = await obs0.refreshAll();
+    assert.deepEqual(s3.detectedProviders, ['codex', 'claude', 'antigravity']);
+    assert.equal(s3.providers.codex.identity.status, 'recent');
+    assert.equal(s3.providers.claude.identity.status, 'no_session');
+    assert.equal(s3.providers.antigravity.identity.status, 'no_session');
+    obs0.dispose();
+
+    // OQ2 hysteresis + transient I/O error semantics via async probePresence seam:
+    // - Never-detected provider with 'error' MUST NOT be added to detectedProviders.
+    // - Previously detected provider with 'error' MUST stay in detectedProviders with status 'error' and reset absence streak.
+    // - Previously detected provider requires 3 consecutive confirmed 'absent' cycles to be removed.
+    const probeState: Record<'codex' | 'claude' | 'antigravity', 'present' | 'absent' | 'error'> = {
+      codex: 'present',
+      claude: 'error', // never detected + transient I/O error -> must stay excluded!
+      antigravity: 'absent',
+    };
+    const obsH = new UsageObservatory({
+      refreshIntervalMs: 0,
+      nowMs: () => clockMs,
+      codex: { codexHome },
+      claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
+      antigravity: { agyDir, agyCliDir, configDir: sharedGeminiCfg, quota: { enabled: false } },
+      probePresence: async (p) => probeState[p],
+    });
+
+    const h1 = await obsH.refreshAll();
+    assert.deepEqual(h1.detectedProviders, ['codex']);
+    assert.equal(h1.providers.claude.identity.status, 'unavailable');
+
+    // 2 consecutive absences on Codex -> MUST remain detected (hysteresis < 3).
+    probeState.codex = 'absent';
+    await obsH.refreshAll();
+    assert.deepEqual(obsH.getSnapshot().detectedProviders, ['codex']);
+    await obsH.refreshAll();
+    assert.deepEqual(obsH.getSnapshot().detectedProviders, ['codex']);
+
+    // Transient I/O error interrupts absence streak and keeps Codex detected with status 'error'.
+    probeState.codex = 'error';
+    const hErr = await obsH.refreshAll();
+    assert.deepEqual(hErr.detectedProviders, ['codex']);
+    assert.equal(hErr.providers.codex.identity.status, 'error');
+
+    // Streak was reset -> requires 3 fresh consecutive absences to remove Codex.
+    probeState.codex = 'absent';
+    await obsH.refreshAll(); // 1
+    assert.deepEqual(obsH.getSnapshot().detectedProviders, ['codex']);
+    await obsH.refreshAll(); // 2
+    assert.deepEqual(obsH.getSnapshot().detectedProviders, ['codex']);
+    const hRemoved = await obsH.refreshAll(); // 3 -> confirmed removal
+    assert.deepEqual(hRemoved.detectedProviders, []);
+    assert.equal(hRemoved.providers.codex.identity.status, 'unavailable');
+    assert.equal(hRemoved.providers.codex.usage.direct.totalTokens, undefined);
+    assert.equal(hRemoved.providers.codex.subscription.freshness, 'unavailable');
+
+    // Re-appearing with empty directory starts fresh (`no_session`, zero stale metrics from prior session).
+    fs.rmSync(path.join(codexHome, 'sessions'), { recursive: true, force: true });
+    probeState.codex = 'present';
+    const hReappear = await obsH.refreshAll();
+    assert.deepEqual(hReappear.detectedProviders, ['codex']);
+    assert.equal(hReappear.providers.codex.identity.status, 'no_session');
+    assert.equal(hReappear.providers.codex.usage.direct.totalTokens, undefined);
+    assert.equal(hReappear.providers.codex.context.series.length, 0);
+
+    obsH.dispose();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -214,6 +214,10 @@ export class SentraUiController implements vscode.Disposable {
   }
 
   async runAuditCommand(format: 'markdown' | 'json'): Promise<boolean> {
+    if (this.core.getDetectedProviders().length === 0) {
+      void vscode.window.showInformationMessage('Sentra: no supported AI providers detected on this machine.');
+      return false;
+    }
     const report = await this.core.triggerAudit();
     if (!report) return false;
     const content = format === 'json' ? formatAuditReportJson(report) : formatAuditReportMarkdown(report);

@@ -286,35 +286,39 @@ export type AuditUiState =
 
 export interface SidebarViewModel {
   updatedAtMs: number;
-  selectedProvider: UiProviderId;
-  otherProviderAlerts: ProviderAlertSummary;
-  identity: IdentityVM;
-  coverage: CoverageVM;
+  initializing: boolean;
+  detectedProviders: UiProviderId[];
+  selectedProvider: UiProviderId | null;
+  otherProviderAlerts: ProviderAlertSummary | null;
+  identity: IdentityVM | null;
+  coverage: CoverageVM | null;
   activeAlerts: AlertItemVM[];
   notEvaluableCount: number;
-  context: ContextMetricVM;
-  burnRate: BurnRateVM;
-  subscription: SubscriptionVM;
-  series: DownsampledSeriesVM;
+  context: ContextMetricVM | null;
+  burnRate: BurnRateVM | null;
+  subscription: SubscriptionVM | null;
+  series: DownsampledSeriesVM | null;
   lastTurn: {
     inferencesInLatestTurn: number | null;
     userTurnCount: number | null;
     latestTurnStatus?: 'started' | 'completed' | 'aborted';
     agenticAlertSeverity?: AlertSeverity;
     agenticTurnPhaseLabel?: string;
-  };
+  } | null;
 }
 
 export interface DashboardViewModel {
   updatedAtMs: number;
+  initializing: boolean;
   activeView: DashboardViewId;
-  selectedProvider: UiProviderId;
-  otherProviderAlerts: ProviderAlertSummary;
-  identity: IdentityVM;
-  coverage: CoverageVM;
+  detectedProviders: UiProviderId[];
+  selectedProvider: UiProviderId | null;
+  otherProviderAlerts: ProviderAlertSummary | null;
+  identity: IdentityVM | null;
+  coverage: CoverageVM | null;
   alerts: AlertItemVM[];
-  context: ContextMetricVM;
-  series: DownsampledSeriesVM;
+  context: ContextMetricVM | null;
+  series: DownsampledSeriesVM | null;
   audit: AuditUiState;
 }
 

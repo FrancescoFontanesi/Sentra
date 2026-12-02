@@ -927,10 +927,13 @@ body {
   position: absolute;
   top: 0;
   left: 0;
-  width: calc(100% / 3);
+  width: calc(100% / var(--si-count, 3));
   height: 3px;
   background: var(--ink);
   transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.si--static .si__namebox {
+  cursor: default;
 }
 
 /* ── Sidebar opening sequence: animates the real sections, hairlines, and chart trace

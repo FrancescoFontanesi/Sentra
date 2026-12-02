@@ -73,8 +73,8 @@ test('PreventiveMonitor reacts via Observatory onDidUpdate without duplicates, d
     assert.equal(find('consumption_acceleration')?.severity, 'critical');
     assert.equal(find('quota_pressure')?.state, 'active');
     assert.equal(find('quota_pressure')?.severity, 'warning');
-    // Claude is unavailable independently without affecting Codex!
-    assert.equal(mon.getProviderSnapshot('claude').alerts[0]?.state, 'not_evaluable');
+    // Claude is undetected -> produces no spurious not_evaluable alerts without affecting Codex!
+    assert.deepEqual(mon.getProviderSnapshot('claude').alerts, []);
 
     // Repeated unchanged refresh -> ZERO duplicate notifications and single alert per rule.
     const updatesAfterInit = monUpdates;
@@ -174,6 +174,51 @@ test('PreventiveMonitor reacts via Observatory onDidUpdate without duplicates, d
     clockMs += 5_000;
     await obs.refreshAll();
     assert.equal(monUpdates, countAfterDispose);
+    obs.dispose();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PF-001: PreventiveMonitor clears alerts when a previously detected provider is removed after hysteresis', async () => {
+  const root = tmpDir('sentra-mon-pf001-');
+  const codexHome = path.join(root, '.codex');
+  const missing = path.join(root, 'missing');
+  let clockMs = Date.parse('2026-12-01T10:00:00Z');
+  let codexProbe: 'present' | 'absent' | 'error' = 'present';
+
+  try {
+    writeWithMtime(
+      path.join(codexHome, 'sessions', '2026', '12', '01', 'rollout-x.jsonl'),
+      '{"timestamp":"2026-12-01T09:59:00Z","type":"session_meta","payload":{"id":"x","session_id":"x","cwd":"F:\\\\Work\\\\Sentra","context_window":100000}}\n' +
+      '{"timestamp":"2026-12-01T09:59:30Z","type":"token_usage_record","payload":{"session_id":"x","response_id":"r1","usage":{"input_tokens":95000,"output_tokens":50,"total_tokens":95050}}}\n',
+      clockMs
+    );
+    const obs = new UsageObservatory({
+      refreshIntervalMs: 0,
+      nowMs: () => clockMs,
+      codex: { codexHome },
+      claude: { claudeConfigDir: missing, claudeJsonPath: path.join(missing, '.claude.json') },
+      antigravity: { agyDir: missing, agyCliDir: missing, configDir: missing, quota: { enabled: false } },
+      probePresence: async (p) => (p === 'codex' ? codexProbe : 'absent'),
+    });
+    const mon = new PreventiveMonitor(obs);
+    await obs.refreshAll();
+    assert.equal(
+      mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')?.state,
+      'active'
+    );
+    assert.deepEqual(mon.getProviderSnapshot('claude').alerts, []);
+
+    // 3 consecutive absences remove Codex -> alerts cleared to [].
+    codexProbe = 'absent';
+    await obs.refreshAll();
+    await obs.refreshAll();
+    await obs.refreshAll();
+    assert.deepEqual(obs.getSnapshot().detectedProviders, []);
+    assert.deepEqual(mon.getProviderSnapshot('codex').alerts, []);
+
+    mon.dispose();
     obs.dispose();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

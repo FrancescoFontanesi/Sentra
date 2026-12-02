@@ -55,7 +55,7 @@ export interface UiCoreDeps {
 }
 
 export class SentraUiCore {
-  private selectedProvider: UiProviderId = 'codex';
+  private selectedProvider: UiProviderId | null = null;
   private dashboardView: DashboardViewId = 'observatory';
   private workspaceVersion = 0;
   private auditSeq = 0;
@@ -86,10 +86,15 @@ export class SentraUiCore {
       if (!this.disposed) this.onBackendUpdate();
     });
 
+    this.reconcileSelectedProvider();
     this.syncStatusBar();
   }
 
-  getSelectedProvider(): UiProviderId {
+  getDetectedProviders(): readonly UiProviderId[] {
+    return this.deps.observatory.getSnapshot().detectedProviders;
+  }
+
+  getSelectedProvider(): UiProviderId | null {
     return this.selectedProvider;
   }
 
@@ -172,11 +177,15 @@ export class SentraUiCore {
     this.pushDashboard();
   }
 
-  /** Executes an on-demand Harness Audit and updates UI state only if workspace and lifecycle remain valid. */
+  /** Executes an on-demand Harness Audit scoped to detected providers and updates UI state only if valid. */
   async triggerAudit(providers?: UiProviderId[]): Promise<HarnessAuditReport | undefined> {
     if (this.disposed) return undefined;
+    const detected = this.getDetectedProviders();
     const targetProviders: UiProviderId[] =
-      providers && providers.length > 0 ? [...new Set(providers)] : ['codex', 'claude', 'antigravity'];
+      providers && providers.length > 0
+        ? [...new Set(providers)].filter((p) => detected.includes(p))
+        : [...detected];
+    if (targetProviders.length === 0) return undefined;
     const runWsVersion = this.workspaceVersion;
     const runSeq = ++this.auditSeq;
     const startedAtMs = this.nowMs();
@@ -192,8 +201,17 @@ export class SentraUiCore {
 
     try {
       const report = await this.deps.runAudit({ providers: targetProviders });
-      // Discard async completion if controller was disposed, workspace changed, or a newer run superseded it.
+      // Discard async completion if controller was disposed, workspace changed, a newer run superseded it,
+      // or a targeted provider disappeared while the audit was running.
       if (this.disposed || this.workspaceVersion !== runWsVersion || this.auditSeq !== runSeq) {
+        return undefined;
+      }
+      const currentDetected = this.getDetectedProviders();
+      if (!targetProviders.every((p) => currentDetected.includes(p))) {
+        this.lastAuditReport = undefined;
+        this.auditState = { status: 'idle', ...this.wsField() };
+        this.pushSidebar();
+        this.pushDashboard();
         return undefined;
       }
       const durationMs = Math.max(0, this.nowMs() - startedAtMs);
@@ -254,7 +272,8 @@ export class SentraUiCore {
         break;
       }
       case 'selectProvider': {
-        if (msg.provider !== this.selectedProvider) {
+        const detected = this.getDetectedProviders();
+        if (detected.includes(msg.provider) && msg.provider !== this.selectedProvider) {
           this.selectedProvider = msg.provider;
           this.lastSidebarSig = undefined;
           this.lastDashboardSig = undefined;
@@ -280,12 +299,15 @@ export class SentraUiCore {
         break;
       }
       case 'promptContextBudget': {
-        await this.deps.promptContextBudget?.(this.selectedProvider, this.contextWindowCap());
+        if (this.selectedProvider !== null) {
+          await this.deps.promptContextBudget?.(this.selectedProvider, this.contextWindowCap(this.selectedProvider));
+        }
         break;
       }
       case 'setContextBudget': {
         // The webview already caps the wheel; the host enforces it again and targets the explicit provider if sent.
         const target = msg.provider ?? this.selectedProvider;
+        if (!target || !this.getDetectedProviders().includes(target)) break;
         const cap = this.contextWindowCap(target);
         await this.deps.setContextBudget?.(target, cap !== null ? Math.min(msg.tokens, cap) : msg.tokens);
         break;
@@ -306,7 +328,21 @@ export class SentraUiCore {
     return ws ? { workspacePath: ws } : {};
   }
 
+  private reconcileSelectedProvider(): void {
+    const detected = this.getDetectedProviders();
+    if (
+      this.auditState.status === 'completed' &&
+      this.auditState.summary.providersAudited.some((p) => !detected.includes(p))
+    ) {
+      this.lastAuditReport = undefined;
+      this.auditState = { status: 'idle', ...this.wsField() };
+    }
+    if (this.selectedProvider !== null && detected.includes(this.selectedProvider)) return;
+    this.selectedProvider = detected[0] ?? null;
+  }
+
   private onBackendUpdate(): void {
+    this.reconcileSelectedProvider();
     this.syncStatusBar();
     this.pushSidebar();
     this.pushDashboard();
@@ -323,11 +359,12 @@ export class SentraUiCore {
 
   private pushSidebar(): void {
     if (this.disposed || !this.sidebarSink || !this.sidebarReady || !this.sidebarSink.visible) return;
+    this.reconcileSelectedProvider();
     const vm = buildSidebarViewModel(
       this.deps.observatory.getSnapshot(),
       this.deps.monitor.getSnapshot(),
       this.selectedProvider,
-      this.deps.getContextBudgetTokens?.(this.selectedProvider) ?? null
+      this.selectedProvider ? (this.deps.getContextBudgetTokens?.(this.selectedProvider) ?? null) : null
     );
     const sig = sidebarViewModelSignature(vm);
     if (sig === this.lastSidebarSig) return;
@@ -337,13 +374,14 @@ export class SentraUiCore {
 
   private pushDashboard(): void {
     if (this.disposed || !this.dashboardSink || !this.dashboardReady || !this.dashboardSink.visible) return;
+    this.reconcileSelectedProvider();
     const vm = buildDashboardViewModel(
       this.deps.observatory.getSnapshot(),
       this.deps.monitor.getSnapshot(),
       this.selectedProvider,
       this.dashboardView,
       this.auditState,
-      this.deps.getContextBudgetTokens?.(this.selectedProvider) ?? null
+      this.selectedProvider ? (this.deps.getContextBudgetTokens?.(this.selectedProvider) ?? null) : null
     );
     const sig = dashboardViewModelSignature(vm);
     if (sig === this.lastDashboardSig) return;
@@ -362,8 +400,9 @@ export class SentraUiCore {
     this.lastAuditReport = undefined;
   }
 
-  /** The target provider's observed context window (Codex), or null when unknown (Claude Code). */
-  private contextWindowCap(provider: UiProviderId = this.selectedProvider): number | null {
+  /** The target provider's observed context window (Codex), or null when unknown. */
+  private contextWindowCap(provider: UiProviderId | null = this.selectedProvider): number | null {
+    if (!provider) return null;
     const w = this.deps.observatory.getSnapshot().providers[provider].context.contextWindowTokens;
     return typeof w === 'number' && w >= MIN_CONTEXT_BUDGET ? Math.round(w) : null;
   }

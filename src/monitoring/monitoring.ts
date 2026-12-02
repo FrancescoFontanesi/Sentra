@@ -120,10 +120,15 @@ export class PreventiveMonitor {
   }
 
   private evaluateSnapshot(obsSnap: ObservatorySnapshot, notify: boolean): void {
+    const detected = new Set(obsSnap.detectedProviders);
     let anyChanged = false;
     for (const provider of ALL_PROVIDERS) {
       try {
-        if (this.evaluateProvider(provider, obsSnap.providers[provider])) {
+        if (!detected.has(provider)) {
+          if (this.clearUndetectedProvider(provider, obsSnap.providers[provider])) {
+            anyChanged = true;
+          }
+        } else if (this.evaluateProvider(provider, obsSnap.providers[provider])) {
           anyChanged = true;
         }
       } catch {
@@ -143,6 +148,20 @@ export class PreventiveMonitor {
         // Isolate subscriber errors.
       }
     }
+  }
+
+  private clearUndetectedProvider(provider: ProviderId, providerSnap: ProviderObservatorySnapshot): boolean {
+    this.lastProviderRef[provider] = providerSnap;
+    this.alertsByProvider[provider].clear();
+    this.lastSessionId[provider] = undefined;
+    if (this.signatures[provider] === '[]') return false;
+    this.signatures[provider] = '[]';
+    this.snapshots[provider] = Object.freeze({
+      provider,
+      updatedAtMs: providerSnap.updatedAtMs,
+      alerts: Object.freeze([]) as unknown as PreventiveAlert[],
+    });
+    return true;
   }
 
   private evaluateProvider(provider: ProviderId, providerSnap: ProviderObservatorySnapshot): boolean {

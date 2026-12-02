@@ -90,6 +90,7 @@ export class SidebarView {
   private readonly attnFoot: HTMLDivElement;
   private readonly attnLackEl: HTMLParagraphElement;
   private readonly attnFootBtn: HTMLButtonElement;
+  private readonly telemetryNodes: HTMLElement[];
   private readonly shell: HTMLElement;
   private fitFrame = 0;
   private lastAttnSig = '';
@@ -213,18 +214,23 @@ export class SidebarView {
     });
     this.attnFoot.append(this.attnFootBtn);
 
-    shell.append(
-      divider(),
+    const ctxDiv = divider();
+    const rateDiv = divider();
+    const attnDiv = divider();
+    this.telemetryNodes = [
+      ctxDiv,
       ctx.root,
       chartBox,
-      divider(),
+      rateDiv,
       rate.root,
       this.quotaDiv,
       quota.root,
-      divider(),
+      attnDiv,
       attn.root,
-      this.attnFoot
-    );
+      this.attnFoot,
+    ];
+
+    shell.append(...this.telemetryNodes);
     root.replaceChildren(shell);
 
     window.addEventListener('resize', () => this.scheduleFit());
@@ -273,16 +279,28 @@ export class SidebarView {
     } else if (
       this.pendingLimit !== null &&
       !this.pendingTimer &&
-      (vm.context.budgetTokens === this.pendingLimit || Date.now() - this.pendingPostedAt > 3_000)
+      ((vm.context?.budgetTokens ?? null) === this.pendingLimit || Date.now() - this.pendingPostedAt > 3_000)
     ) {
       this.pendingLimit = null;
       this.pendingProvider = null;
     }
+
+    const hasProvider =
+      vm.selectedProvider !== null &&
+      vm.identity !== null &&
+      vm.context !== null &&
+      vm.burnRate !== null &&
+      vm.subscription !== null &&
+      vm.series !== null;
+
     this.updateHeader(vm);
-    this.updateContext(vm);
-    this.updateRate(vm);
-    this.updateQuota(vm);
-    this.updateAttention(vm);
+    for (const node of this.telemetryNodes) node.hidden = !hasProvider;
+    if (hasProvider) {
+      this.updateContext(vm);
+      this.updateRate(vm);
+      this.updateQuota(vm);
+      this.updateAttention(vm);
+    }
     this.fit();
     if (first) this.intro();
   }
@@ -329,10 +347,24 @@ export class SidebarView {
   }
 
   private updateHeader(vm: SidebarViewModel): void {
-    const id = vm.identity;
-    this.dial.update(vm.selectedProvider, vm.otherProviderAlerts);
+    this.dial.update(vm.selectedProvider, vm.detectedProviders, vm.otherProviderAlerts, vm.initializing);
 
     this.bannerSlot.replaceChildren();
+    const id = vm.identity;
+    if (!id) {
+      const s = el('div', 'state-strip');
+      if (vm.initializing) {
+        s.append(el('span', 'sb-text', 'Detecting local AI providers...'));
+      } else {
+        s.append(
+          el('span', 'sb-strong', 'No supported AI providers detected'),
+          el('span', 'sb-text', 'Install or start Codex, Claude Code, or Antigravity to begin passive telemetry.'),
+          createButton('Retry', () => this.post({ type: 'refreshObservatory' }), { variant: 'outline' })
+        );
+      }
+      this.bannerSlot.append(s);
+      return;
+    }
     if (id.status === 'error') {
       const s = el('div', 'state-strip state-strip--err');
       s.append(
@@ -353,7 +385,7 @@ export class SidebarView {
   // Optimistic: the new limit shows at once and is saved once the wheel stops, pinned to its provider.
   private stepLimit(dir: 1 | -1): void {
     const vm = this.lastVm;
-    if (!vm) return;
+    if (!vm || !vm.selectedProvider || !vm.context) return;
     const targetProvider = vm.selectedProvider;
     const next = stepContextBudget(this.currentLimit(vm), vm.context.currentTokens, dir, vm.context.windowTokens);
     this.pendingLimit = next;
@@ -371,11 +403,13 @@ export class SidebarView {
 
   private currentLimit(vm: SidebarViewModel): number | null {
     if (this.pendingLimit !== null && this.pendingProvider === vm.selectedProvider) return this.pendingLimit;
-    return vm.context.budget.enabled && vm.context.budgetTokens ? vm.context.budgetTokens : null;
+    return vm.context && vm.context.budget.enabled && vm.context.budgetTokens ? vm.context.budgetTokens : null;
   }
 
   private updateContext(vm: SidebarViewModel): void {
     const c = vm.context;
+    const series = vm.series;
+    if (!c || !series) return;
     const limit = this.currentLimit(vm);
     const cur = c.currentTokens;
     const over = limit !== null && cur !== null && cur > limit;
@@ -405,14 +439,15 @@ export class SidebarView {
             ? `+${fmtTokens(cur - limit)} tokens above your limit`
             : `${fmtTokens(limit - cur)} tokens below your limit`;
 
-    const n = vm.series.rawPointCount;
+    const n = series.rawPointCount;
     this.chartCountEl.textContent = n > 0 ? `Last ${n}` : '';
     this.chartCountEl.title = `Last ${n} inference${n === 1 ? '' : 's'}`;
-    this.chart.update(vm.series, limit);
+    this.chart.update(series, limit);
   }
 
   private updateRate(vm: SidebarViewModel): void {
     const br = vm.burnRate;
+    if (!br) return;
     this.rateAside.textContent = br.coverage === 'partial' ? 'Last 5 min · partial data' : 'Last 5 min';
     animateCounter(this.rateValueEl, br.inputPerMin, (v) => fmtTokens(v));
 
@@ -446,6 +481,7 @@ export class SidebarView {
 
   private updateQuota(vm: SidebarViewModel): void {
     const sub = vm.subscription;
+    if (!sub) return;
     const disabled = Boolean(sub.disabled);
     this.quotaDiv.hidden = disabled;
     this.quotaSec.hidden = disabled;
@@ -509,7 +545,7 @@ export class SidebarView {
   private updateAttention(vm: SidebarViewModel): void {
     const items: Array<{ crit: boolean; title: string; detail: string }> = [];
     const limit = this.currentLimit(vm);
-    if (limit !== null && vm.context.currentTokens !== null && vm.context.currentTokens > limit) {
+    if (limit !== null && vm.context && vm.context.currentTokens !== null && vm.context.currentTokens > limit) {
       items.push({ crit: false, title: 'Context above personal limit', detail: 'Consider reviewing the context' });
     }
     for (const a of vm.activeAlerts) {

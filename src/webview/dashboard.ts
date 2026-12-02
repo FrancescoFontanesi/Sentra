@@ -47,12 +47,13 @@ export class DashboardView {
   private readonly budgetAnalysisHost: HTMLDivElement;
 
   // Diagnostic 01: Preventive Rules Ledger (Compact Expandable Table)
+  private readonly ledgerSection: HTMLElement;
   private readonly ledgerMetaEl: HTMLSpanElement;
   private readonly ledgerTableHost: HTMLDivElement;
   private readonly ledgerPersonalNote: HTMLDivElement;
 
   private activeView: DashboardViewId = 'observatory';
-  private lastProvider: UiProviderId | undefined;
+  private lastProvider: UiProviderId | null | undefined;
   private auditScope: AuditScopeChoice = 'all';
   private readonly expandedEvidence = new Set<string>();
   private lastVm: DashboardViewModel | undefined;
@@ -125,8 +126,8 @@ export class DashboardView {
     this.evoChart.element.append(this.budgetAnalysisHost);
 
     // Diagnostic 01: Preventive Rules Ledger (sole diagnostic section below Context Analysis)
-    const ledgerSection = el('section', 'ledger-section');
-    ledgerSection.setAttribute('aria-label', 'Preventive rules ledger');
+    this.ledgerSection = el('section', 'ledger-section');
+    this.ledgerSection.setAttribute('aria-label', 'Preventive rules ledger');
     const ledgerHead = el('div', 'row-between');
     ledgerHead.append(el('span', 't-label', '01 / PREVENTIVE RULES LEDGER'));
     this.ledgerMetaEl = el('span', 't-micro', '');
@@ -134,13 +135,13 @@ export class DashboardView {
     this.ledgerTableHost = el('div');
     this.ledgerPersonalNote = el('div', 'ledger-personal-note');
     this.ledgerPersonalNote.style.display = 'none';
-    ledgerSection.append(ledgerHead, this.ledgerTableHost, this.ledgerPersonalNote);
+    this.ledgerSection.append(ledgerHead, this.ledgerTableHost, this.ledgerPersonalNote);
 
     this.obsContainer.append(
       this.idLine,
       this.stateBannerSlot,
       this.evoChart.element,
-      ledgerSection
+      this.ledgerSection
     );
 
     // ── View 02: Harness Auditor ──
@@ -169,17 +170,22 @@ export class DashboardView {
     // Update single-source-of-truth provider readout (controlled from Sidebar)
     const CODES: Record<UiProviderId, string> = { codex: 'CDX', claude: 'CLD', antigravity: 'AGY' };
     const NAMES: Record<UiProviderId, string> = { codex: 'CODEX', claude: 'CLAUDE CODE', antigravity: 'ANTIGRAVITY' };
-    this.provCodeEl.textContent = CODES[vm.selectedProvider];
-    decodeElement(this.provNameEl, NAMES[vm.selectedProvider], providerChanged);
+    if (vm.selectedProvider !== null) {
+      this.provCodeEl.textContent = CODES[vm.selectedProvider];
+      decodeElement(this.provNameEl, NAMES[vm.selectedProvider], providerChanged);
+    } else {
+      this.provCodeEl.textContent = vm.initializing ? 'INIT' : '—';
+      this.provNameEl.textContent = vm.initializing ? 'DETECTING' : 'NO PROVIDERS';
+    }
 
-    const otherCode = CODES[vm.otherProviderAlerts.provider];
-    if (vm.otherProviderAlerts.activeCritical > 0) {
+    const other = vm.otherProviderAlerts;
+    if (other && other.activeCritical > 0) {
       this.provOtherEl.className = 'mark mark--attn';
-      this.provOtherEl.textContent = `${otherCode} ×${vm.otherProviderAlerts.activeCritical} CRIT`;
+      this.provOtherEl.textContent = `${CODES[other.provider]} ×${other.activeCritical} CRIT`;
       this.provOtherEl.style.display = '';
-    } else if (vm.otherProviderAlerts.activeWarning > 0) {
+    } else if (other && other.activeWarning > 0) {
       this.provOtherEl.className = 'mark mark--outline';
-      this.provOtherEl.textContent = `${otherCode} ▲${vm.otherProviderAlerts.activeWarning}`;
+      this.provOtherEl.textContent = `${CODES[other.provider]} ▲${other.activeWarning}`;
       this.provOtherEl.style.display = '';
     } else {
       this.provOtherEl.style.display = 'none';
@@ -196,13 +202,42 @@ export class DashboardView {
     if (vm.activeView === 'observatory') {
       this.updateObservatory(vm);
     } else {
-      this.updateAuditor(vm.audit);
+      this.updateAuditor(vm.audit, vm.detectedProviders, vm.initializing);
     }
   }
 
   private updateObservatory(vm: DashboardViewModel): void {
-    // Compact session reference & essential observation validity indicators
     this.idLine.replaceChildren();
+    this.stateBannerSlot.replaceChildren();
+
+    if (
+      vm.selectedProvider === null ||
+      vm.identity === null ||
+      vm.coverage === null ||
+      vm.context === null ||
+      vm.series === null
+    ) {
+      this.evoChart.element.style.display = 'none';
+      this.ledgerSection.style.display = 'none';
+      const b = el('div', 'state-strip');
+      b.append(
+        createMark(vm.initializing ? '□ INITIALIZING' : '— NO PROVIDERS DETECTED', 'muted'),
+        el(
+          'span',
+          't-data mut',
+          vm.initializing
+            ? 'Detecting local Codex, Claude Code, and Antigravity environments...'
+            : 'No supported AI providers were detected on this machine. Install or start Codex, Claude Code, or Antigravity to enable passive monitoring.'
+        )
+      );
+      this.stateBannerSlot.append(b);
+      return;
+    }
+
+    this.evoChart.element.style.display = '';
+    this.ledgerSection.style.display = '';
+
+    // Compact session reference & essential observation validity indicators
     const idLeft = el('div', 'row-inline');
     idLeft.append(
       createMark(
@@ -345,7 +380,7 @@ export class DashboardView {
       const toggle = () => {
         if (this.expandedEvidence.has(a.id)) this.expandedEvidence.delete(a.id);
         else this.expandedEvidence.add(a.id);
-        if (this.lastVm) this.renderLedgerTable(this.lastVm.alerts, this.lastVm.context.budget);
+        if (this.lastVm && this.lastVm.context) this.renderLedgerTable(this.lastVm.alerts, this.lastVm.context.budget);
       };
       tr.addEventListener('click', toggle);
       tr.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -423,9 +458,21 @@ export class DashboardView {
     }
   }
 
-  // ── View 02: Compact Harness Auditor Diagnostic Summary (preserved unchanged) ──
-  private updateAuditor(audit: AuditUiState): void {
+  // ── View 02: Compact Harness Auditor Diagnostic Summary (scoped to detected providers) ──
+  private updateAuditor(
+    audit: AuditUiState,
+    detectedProviders: readonly UiProviderId[],
+    initializing: boolean
+  ): void {
+    if (detectedProviders.length === 1) {
+      this.auditScope = detectedProviders[0]!;
+    } else if (this.auditScope !== 'all' && !detectedProviders.includes(this.auditScope)) {
+      this.auditScope = 'all';
+    }
+
     const sig = JSON.stringify([
+      initializing,
+      detectedProviders,
       this.auditScope,
       audit.status,
       audit.status === 'completed'
@@ -439,37 +486,54 @@ export class DashboardView {
     this.audContainer.replaceChildren();
 
     const isRunning = audit.status === 'running';
+    const hasDetected = detectedProviders.length > 0;
     const targetProviders = (): UiProviderId[] =>
-      this.auditScope === 'all' ? ['codex', 'claude', 'antigravity'] : [this.auditScope];
+      !hasDetected
+        ? []
+        : detectedProviders.length === 1
+          ? [detectedProviders[0]!]
+          : this.auditScope === 'all'
+            ? [...detectedProviders]
+            : [this.auditScope];
 
     const actionBar = el('div', 'aud-bar');
     const leftActs = el('div', 'row-inline');
     leftActs.append(el('span', 't-label', '02 / HARNESS AUDITOR · READ-ONLY ON DEMAND'));
 
     const controls = el('div', 'aud-bar__controls');
-    const scopeGrp = el('div', 'aud-scope-grp');
-    scopeGrp.setAttribute('role', 'radiogroup');
-    scopeGrp.setAttribute('aria-label', 'Audit provider scope');
-    for (const s of [
-      { id: 'all' as const, label: 'ALL' },
-      { id: 'codex' as const, label: 'CODEX' },
-      { id: 'claude' as const, label: 'CLAUDE' },
-      { id: 'antigravity' as const, label: 'AGY' },
-    ]) {
-      const b = createButton(s.label, () => {
-        this.auditScope = s.id;
-        this.lastAuditSig = '';
-        if (this.lastVm) this.updateAuditor(this.lastVm.audit);
-      }, { variant: this.auditScope === s.id ? 'primary' : 'outline', disabled: isRunning });
-      b.setAttribute('role', 'radio');
-      b.setAttribute('aria-checked', String(this.auditScope === s.id));
-      scopeGrp.append(b);
+    const SCOPE_LABELS: Record<UiProviderId, string> = {
+      codex: 'CODEX',
+      claude: 'CLAUDE',
+      antigravity: 'AGY',
+    };
+
+    if (detectedProviders.length >= 2) {
+      const scopeGrp = el('div', 'aud-scope-grp');
+      scopeGrp.setAttribute('role', 'radiogroup');
+      scopeGrp.setAttribute('aria-label', 'Audit provider scope');
+      const choices: Array<{ id: AuditScopeChoice; label: string }> = [
+        { id: 'all', label: 'ALL' },
+        ...detectedProviders.map((id) => ({ id, label: SCOPE_LABELS[id] })),
+      ];
+      for (const s of choices) {
+        const b = createButton(s.label, () => {
+          this.auditScope = s.id;
+          this.lastAuditSig = '';
+          if (this.lastVm) this.updateAuditor(this.lastVm.audit, this.lastVm.detectedProviders, this.lastVm.initializing);
+        }, { variant: this.auditScope === s.id ? 'primary' : 'outline', disabled: isRunning });
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', String(this.auditScope === s.id));
+        scopeGrp.append(b);
+      }
+      controls.append(scopeGrp, el('span', 'aud-act-sep'));
+    } else if (detectedProviders.length === 1) {
+      controls.append(createMark(SCOPE_LABELS[detectedProviders[0]!], 'outline'), el('span', 'aud-act-sep'));
     }
 
     const runBtn = createButton(
       isRunning ? 'AUDITING...' : 'RUN AUDIT',
       () => this.post({ type: 'runAudit', providers: targetProviders() }),
-      { variant: 'primary', disabled: isRunning }
+      { variant: 'primary', disabled: isRunning || !hasDetected }
     );
     runBtn.classList.add('aud-run-btn');
 
@@ -485,9 +549,25 @@ export class DashboardView {
       })
     );
 
-    controls.append(scopeGrp, el('span', 'aud-act-sep'), runBtn, el('span', 'aud-act-sep'), exportsGrp);
+    controls.append(runBtn, el('span', 'aud-act-sep'), exportsGrp);
     actionBar.append(leftActs, controls);
     this.audContainer.append(actionBar);
+
+    if (!hasDetected && audit.status !== 'completed') {
+      const st = el('div', 'state-strip');
+      st.append(
+        createMark(initializing ? '□ INITIALIZING' : '— NO PROVIDERS DETECTED', 'muted'),
+        el(
+          'span',
+          't-data mut',
+          initializing
+            ? 'Detecting local Codex, Claude Code, and Antigravity environments...'
+            : 'No supported AI providers detected on this machine. Harness auditing is unavailable until a provider is detected.'
+        )
+      );
+      this.audContainer.append(st);
+      return;
+    }
 
     if (audit.status === 'idle' || audit.status === 'cleared') {
       const st = el('div', 'state-strip');

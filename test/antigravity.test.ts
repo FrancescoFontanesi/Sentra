@@ -421,6 +421,7 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
 
     // ViewModel & Context Budget (uncapped) + 3-provider StatusBar + Protocol
     const sbVm = buildSidebarViewModel(snap, monSnap, 'antigravity', 100_000);
+    assert.ok(sbVm.context && sbVm.subscription);
     assert.equal(sbVm.context.budget.enabled, true);
     assert.equal(sbVm.context.budget.currentExcessTokens, 50_000);
     assert.equal(sbVm.context.windowUnavailableReason, 'WINDOW N/A · NOT REPORTED BY ANTIGRAVITY');
@@ -448,6 +449,7 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
       assert.equal(disabledMon.providers[pid].alerts.some((a) => a.ruleId === 'quota_pressure'), false);
     }
     const disabledSb = buildSidebarViewModel(disabledSnap, disabledMon, 'antigravity', 100_000);
+    assert.ok(disabledSb.subscription);
     assert.equal(disabledSb.subscription.disabled, true);
     assert.equal(disabledSb.subscription.windows.length, 0);
 
@@ -512,7 +514,8 @@ test('Antigravity Harness Auditor covers 7 categories, plugin overrides, P6 expo
     assert.ok(routing && (routing.details as { routingEnvVarNames: string[] }).routingEnvVarNames.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE'));
 
     const md = formatAuditReportMarkdown(report);
-    assert.ok(md.includes('antigravity') || md.includes('Antigravity'));
+    assert.ok(md.includes('| Antigravity |'), 'OQ4: Antigravity section displays Antigravity name in Markdown');
+    assert.ok(!md.includes('| Claude Code |'), 'OQ4: Antigravity-only report must not mislabel section as Claude Code');
     assert.ok(!md.includes('secret'), 'Secrets never leaked into Markdown report');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

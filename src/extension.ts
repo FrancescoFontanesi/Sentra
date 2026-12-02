@@ -86,6 +86,10 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
   activeUi = ui;
 
   const auditCmd = vscode.commands.registerCommand('sentra.runHarnessAudit', async () => {
+    if (observatory.getSnapshot().detectedProviders.length === 0) {
+      void vscode.window.showInformationMessage('Sentra: no supported AI providers detected on this machine.');
+      return;
+    }
     const pick = await vscode.window.showQuickPick(
       [
         { label: 'Markdown', description: 'Readable report formatted for review or coding-agent context', format: 'markdown' as const },

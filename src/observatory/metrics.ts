@@ -273,6 +273,7 @@ export interface ProviderObservatorySnapshot {
 export interface ObservatorySnapshot {
   updatedAtMs: number;
   workspace?: string;
+  detectedProviders: readonly ProviderId[];
   providers: Record<ProviderId, ProviderObservatorySnapshot>;
 }
 

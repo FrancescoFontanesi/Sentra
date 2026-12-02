@@ -27,16 +27,27 @@ function makeObsSnapshot(
   codexOverrides?: Partial<ProviderObservatorySnapshot>,
   claudeOverrides?: Partial<ProviderObservatorySnapshot>,
   nowMs = 1_700_000_000_000,
-  antigravityOverrides?: Partial<ProviderObservatorySnapshot>
+  antigravityOverrides?: Partial<ProviderObservatorySnapshot>,
+  detectedProviders?: Array<'codex' | 'claude' | 'antigravity'>
 ): ObservatorySnapshot {
+  const providers = {
+    codex: { ...createInitialProviderSnapshot('codex', nowMs), ...codexOverrides },
+    claude: { ...createInitialProviderSnapshot('claude', nowMs), ...claudeOverrides },
+    antigravity: { ...createInitialProviderSnapshot('antigravity', nowMs), ...antigravityOverrides },
+  };
+  const noOverrides = !codexOverrides && !claudeOverrides && !antigravityOverrides;
+  const resolvedDetected =
+    detectedProviders ??
+    (noOverrides
+      ? []
+      : (['codex', 'claude', 'antigravity'] as const).filter(
+          (p) => providers[p].identity.status !== 'unavailable'
+        ));
   return {
     updatedAtMs: nowMs,
     workspace: 'f:\\Sentra',
-    providers: {
-      codex: { ...createInitialProviderSnapshot('codex', nowMs), ...codexOverrides },
-      claude: { ...createInitialProviderSnapshot('claude', nowMs), ...claudeOverrides },
-      antigravity: { ...createInitialProviderSnapshot('antigravity', nowMs), ...antigravityOverrides },
-    },
+    detectedProviders: resolvedDetected,
+    providers,
   };
 }
 
@@ -350,6 +361,7 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
   const dash = buildDashboardViewModel(obs, mon, 'claude', 'observatory', { status: 'idle' });
 
   // Claude window capacity MUST stay null (never invented)
+  assert.ok(dash.context && dash.identity);
   assert.equal(dash.context.windowTokens, null);
   assert.equal(dash.context.occupancyPercent, null);
   assert.ok(dash.context.windowUnavailableReason?.includes('CLAUDE'));
@@ -368,6 +380,7 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
 
   // Sidebar focuses on operational monitoring: decimated series (<= 120 pts), Context Budget, burn rate, stale quota, last turn (zero Auditor/CacheRead bloat)
   const sb = buildSidebarViewModel(obs, mon, 'claude', 40_000);
+  assert.ok(sb.series && sb.context && sb.burnRate && sb.subscription && sb.lastTurn && sb.identity);
   assert.equal(sb.series.rawPointCount, 0);
   assert.equal(sb.context.budgetTokens, 40_000);
   assert.equal(sb.context.budgetPercent, 112.5);
@@ -393,6 +406,7 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
     mon,
     'codex'
   );
+  assert.ok(sbMismatch.identity);
   assert.equal(sbMismatch.identity.workspaceMatch, 'mismatched');
   assert.equal(sbMismatch.identity.isHistoricalSession, true);
 
@@ -404,6 +418,7 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
     compactions: [{ eventId: 'c1', afterInferenceIndex: 200 }],
   };
   const sbLong = buildSidebarViewModel(makeObsSnapshot(longCodex, claudeSnap, nowMs), mon, 'codex');
+  assert.ok(sbLong.series);
   assert.equal(sbLong.series.rawPointCount, 100);
   assert.equal(sbLong.series.wasDownsampled, false);
   assert.equal(sbLong.series.compactions.length, 0);
@@ -476,8 +491,10 @@ test('buildStatusBarState aggregates both providers, prioritizes Critical, and n
     coverage: { evaluable: true, status: 'partial' },
     summary: 'warn',
   };
+  const claudeActive = createInitialProviderSnapshot('claude', nowMs);
+  claudeActive.identity.status = 'recent';
   const sbCrit = buildStatusBarState(
-    makeObsSnapshot(codexPartial, claudeUnavailable, nowMs),
+    makeObsSnapshot(codexPartial, claudeActive, nowMs, undefined, ['codex', 'claude']),
     makeMonSnapshot([critAlert], [warnAlert], nowMs)
   );
   assert.equal(sbCrit.isCritical, true);
@@ -485,7 +502,7 @@ test('buildStatusBarState aggregates both providers, prioritizes Critical, and n
 
   // 4. Warning only -> monochrome (isCritical=false)
   const sbWarn = buildStatusBarState(
-    makeObsSnapshot(codexPartial, claudeUnavailable, nowMs),
+    makeObsSnapshot(codexPartial, claudeActive, nowMs, undefined, ['codex', 'claude']),
     makeMonSnapshot([], [warnAlert], nowMs)
   );
   assert.equal(sbWarn.isCritical, false);
@@ -551,7 +568,7 @@ test('downsampleContextSeries handles 6,500+ points deterministically while pres
 });
 
 test('SentraUiCore synchronizes provider, suppresses hidden updates, rehydrates on reopen, and guards async audit on workspace change/dispose', async () => {
-  let obsSnap = makeObsSnapshot();
+  let obsSnap = makeObsSnapshot(undefined, undefined, undefined, undefined, ['codex', 'claude', 'antigravity']);
   let monSnap = makeMonSnapshot();
   const obsListeners = new Set<() => void>();
   const monListeners = new Set<() => void>();
@@ -874,6 +891,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   const m1 = sbMessages.at(-1);
   assert.equal(m1?.type, 'sidebarState');
   if (m1?.type === 'sidebarState') {
+    assert.ok(m1.payload.context);
     assert.equal(m1.payload.context.budget.budgetTokens, 200_000);
     assert.equal(m1.payload.context.budget.currentExcessTokens, 40_000);
     assert.equal(m1.payload.context.budget.theoreticalInputReductionPercent, 11.1);
@@ -884,6 +902,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   const m2 = sbMessages.at(-1);
   assert.equal(m2?.type, 'sidebarState');
   if (m2?.type === 'sidebarState') {
+    assert.ok(m2.payload.context);
     assert.equal(m2.payload.context.budget.budgetTokens, 100_000);
     assert.equal(m2.payload.context.budget.cumulativeExcessTokens, 160_000);
     assert.equal(m2.payload.context.budget.theoreticalInputReductionPercent, 44.4);
@@ -899,7 +918,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   // Wheel step from the sidebar writes the exact value for the selected provider only
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 128_000 }, 'sidebar');
   const mWheel = sbMessages.at(-1);
-  if (mWheel?.type === 'sidebarState') assert.equal(mWheel.payload.context.budget.budgetTokens, 128_000);
+  if (mWheel?.type === 'sidebarState') assert.equal(mWheel.payload.context?.budget.budgetTokens, 128_000);
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 100_000 }, 'sidebar');
 
   // Switch provider to Claude -> uses independent 80K budget (unchanged by Codex edit!)
@@ -907,6 +926,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   const m3 = sbMessages.at(-1);
   assert.equal(m3?.type, 'sidebarState');
   if (m3?.type === 'sidebarState') {
+    assert.ok(m3.payload.context);
     assert.equal(m3.payload.context.budget.budgetTokens, 80_000);
     assert.equal(m3.payload.context.budget.currentExcessTokens, 30_000);
     assert.equal(m3.payload.context.windowTokens, null);
@@ -927,6 +947,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   const m4 = sbMessages.at(-1);
   assert.equal(m4?.type, 'sidebarState');
   if (m4?.type === 'sidebarState') {
+    assert.ok(m4.payload.context);
     assert.equal(m4.payload.context.budget.currentExcessTokens, 0);
     assert.equal(m4.payload.context.budget.cumulativeExcessTokens, 0);
     assert.equal(m4.payload.context.budget.overBudget, false);
@@ -1057,6 +1078,7 @@ test('SentraUiCore applies independent per-provider Context Budgets and updates 
   const m1 = sbMsgs.at(-1);
   assert.equal(m1?.type, 'sidebarState');
   if (m1?.type === 'sidebarState') {
+    assert.ok(m1.payload.context);
     assert.equal(m1.payload.context.budget.budgetTokens, 120_000);
     assert.equal(m1.payload.context.budget.currentExcessTokens, 80_000);
     assert.equal(m1.payload.context.budget.overBudget, true);
@@ -1067,7 +1089,7 @@ test('SentraUiCore applies independent per-provider Context Budgets and updates 
   const m2 = sbMsgs.at(-1);
   if (m2?.type === 'sidebarState') {
     assert.equal(m2.payload.selectedProvider, 'claude');
-    assert.equal(m2.payload.context.budget.enabled, false);
+    assert.equal(m2.payload.context?.budget.enabled, false);
   }
 
   // Prompt routes to active provider ('claude')
@@ -1079,6 +1101,7 @@ test('SentraUiCore applies independent per-provider Context Budgets and updates 
   core.onConfigChanged();
   const m3 = sbMsgs.at(-1);
   if (m3?.type === 'sidebarState') {
+    assert.ok(m3.payload.context);
     assert.equal(m3.payload.context.budget.enabled, true);
     assert.equal(m3.payload.context.budget.budgetTokens, 100_000);
     assert.equal(m3.payload.context.budget.currentExcessTokens, 50_000);
@@ -1160,7 +1183,7 @@ test('buildSidebarViewModel caches tail series by reference and budget cache sta
   const vm1 = buildSidebarViewModel(obs, mon, 'codex', 64_000);
   const vm2 = buildSidebarViewModel(obs, mon, 'codex', 96_000);
   assert.equal(vm1.series, vm2.series, 'Sidebar tail series must reuse cached projection for unchanged series');
-  assert.equal(vm1.series.rawPointCount, 100);
+  assert.equal(vm1.series?.rawPointCount, 100);
 
   // Cycling 20 distinct budgets over the same series must succeed deterministically without unbounded retention.
   for (let k = 1; k <= 20; k += 1) {
@@ -1168,4 +1191,171 @@ test('buildSidebarViewModel caches tail series by reference and budget cache sta
     assert.equal(m.enabled, true);
     assert.equal(m.budgetTokens, k * 10_000);
   }
+});
+
+test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coherently across 0, 1, 2, and 3 detected providers while preserving personal budgets', async () => {
+  const nowMs = 1_700_000_000_000;
+  const mkNominal = (p: 'codex' | 'claude' | 'antigravity') => {
+    const s = createInitialProviderSnapshot(p, nowMs);
+    s.identity.status = 'active';
+    s.coverage.level = 'complete';
+    s.context = {
+      series: [{ inferenceId: `${p}-1`, totalInputTokens: 60_000, timestampMs: nowMs }],
+      compactions: [],
+      currentContextTokens: 60_000,
+      isCurrentContextFromLatestInference: true,
+    };
+    return s;
+  };
+  const mkUnavail = (p: 'codex' | 'claude' | 'antigravity') => {
+    const s = createInitialProviderSnapshot(p, nowMs);
+    s.identity.status = 'unavailable';
+    return s;
+  };
+  const resolvedAlert = (p: 'codex' | 'claude' | 'antigravity'): PreventiveAlert => ({
+    id: `${p}:session:context_pressure`,
+    ruleId: 'context_pressure',
+    provider: p,
+    scope: 'session',
+    state: 'resolved',
+    updatedAtMs: nowMs,
+    evidence: {},
+    coverage: { evaluable: true, status: 'complete' },
+    summary: 'ok',
+  });
+
+  // 0 providers (post-init, all unavailable)
+  let obsSnap = makeObsSnapshot(mkUnavail('codex'), mkUnavail('claude'), nowMs, mkUnavail('antigravity'), []);
+  let monSnap = makeMonSnapshot([], [], nowMs, []);
+  const obsListeners = new Set<() => void>();
+  let lastStatusBar: StatusBarState | undefined;
+  const auditedScopes: Array<Array<'codex' | 'claude' | 'antigravity'> | undefined> = [];
+  const budgets: Record<'codex' | 'claude' | 'antigravity', number | null> = {
+    codex: 120_000,
+    claude: 90_000,
+    antigravity: 150_000,
+  };
+
+  const core = new SentraUiCore({
+    observatory: {
+      getSnapshot: () => obsSnap,
+      onDidUpdate: (cb) => {
+        const fn = () => cb(obsSnap);
+        obsListeners.add(fn);
+        return () => obsListeners.delete(fn);
+      },
+      refresh: async () => obsSnap,
+    },
+    monitor: {
+      getSnapshot: () => monSnap,
+      onDidUpdate: () => () => {},
+    },
+    runAudit: async (opts) => {
+      auditedScopes.push(opts?.providers ? [...opts.providers] : undefined);
+      return makeFakeAuditReport();
+    },
+    openFormattedReport: async () => {},
+    openDashboardSurface: () => {},
+    statusBar: { apply: (s) => { lastStatusBar = s; } },
+    getWorkspacePath: () => 'f:\\Sentra',
+    getContextBudgetTokens: (p) => budgets[p],
+    nowMs: () => nowMs,
+  });
+
+  const sbMsgs: HostToWebviewMessage[] = [];
+  core.attachSidebar({ visible: true, postMessage: (m) => { sbMsgs.push(m); } });
+  await core.handleRawMessage({ type: 'ready', surface: 'sidebar' }, 'sidebar');
+
+  // 0 providers: selectedProvider is null, StatusBar reports NO PROVIDERS, selectProvider ignored, triggerAudit no-ops.
+  assert.equal(core.getSelectedProvider(), null);
+  assert.equal(lastStatusBar?.text, 'SENTRA · — NO PROVIDERS');
+  const m0 = sbMsgs.at(-1);
+  assert.equal(m0?.type, 'sidebarState');
+  if (m0?.type === 'sidebarState') {
+    assert.deepEqual(m0.payload.detectedProviders, []);
+    assert.equal(m0.payload.selectedProvider, null);
+    assert.equal(m0.payload.otherProviderAlerts, null);
+    assert.equal(m0.payload.initializing, false);
+  }
+  await core.handleRawMessage({ type: 'selectProvider', provider: 'codex' }, 'sidebar');
+  assert.equal(core.getSelectedProvider(), null);
+  assert.equal(await core.triggerAudit(), undefined);
+  assert.equal(auditedScopes.length, 0);
+
+  // 1 provider (Claude only): auto-selected, otherProviderAlerts is null, StatusBar nominal (no PARTIAL from absent Codex/AGY), audit scoped to ['claude'].
+  obsSnap = makeObsSnapshot(mkUnavail('codex'), mkNominal('claude'), nowMs, mkUnavail('antigravity'), ['claude']);
+  monSnap = makeMonSnapshot([], [resolvedAlert('claude')], nowMs, []);
+  for (const fn of obsListeners) fn();
+  assert.equal(core.getSelectedProvider(), 'claude');
+  assert.equal(lastStatusBar?.text, 'SENTRA · ■ 0 ALERTS');
+  assert.equal(lastStatusBar?.tooltip.includes('CDX:'), false);
+  assert.equal(lastStatusBar?.tooltip.includes('CLD:'), true);
+  const m1 = sbMsgs.at(-1);
+  if (m1?.type === 'sidebarState') {
+    assert.deepEqual(m1.payload.detectedProviders, ['claude']);
+    assert.equal(m1.payload.selectedProvider, 'claude');
+    assert.equal(m1.payload.otherProviderAlerts, null);
+    assert.equal(m1.payload.context?.budget.budgetTokens, 90_000);
+  }
+  await core.triggerAudit();
+  assert.deepEqual(auditedScopes.at(-1), ['claude']);
+
+  // 2 providers (Codex + Claude): Codex appears, current selection ('claude') is preserved, otherProviderAlerts points to 'codex'.
+  obsSnap = makeObsSnapshot(mkNominal('codex'), mkNominal('claude'), nowMs, mkUnavail('antigravity'), ['codex', 'claude']);
+  monSnap = makeMonSnapshot([resolvedAlert('codex')], [resolvedAlert('claude')], nowMs, []);
+  for (const fn of obsListeners) fn();
+  assert.equal(core.getSelectedProvider(), 'claude');
+  const m2 = sbMsgs.at(-1);
+  if (m2?.type === 'sidebarState') {
+    assert.deepEqual(m2.payload.detectedProviders, ['codex', 'claude']);
+    assert.equal(m2.payload.otherProviderAlerts?.provider, 'codex');
+  }
+  await core.triggerAudit();
+  assert.deepEqual(auditedScopes.at(-1), ['codex', 'claude']);
+
+  // Removal of selected provider ('claude') -> falls back to 'codex' and preserves 'claude' personal budget if it returns later.
+  obsSnap = makeObsSnapshot(mkNominal('codex'), mkUnavail('claude'), nowMs, mkUnavail('antigravity'), ['codex']);
+  for (const fn of obsListeners) fn();
+  assert.equal(core.getSelectedProvider(), 'codex');
+  assert.equal(budgets.claude, 90_000);
+
+  // Re-detecting Claude + Antigravity (3 providers) -> selection stays 'codex', personal budget for Claude still intact.
+  obsSnap = makeObsSnapshot(mkNominal('codex'), mkNominal('claude'), nowMs, mkNominal('antigravity'), ['codex', 'claude', 'antigravity']);
+  for (const fn of obsListeners) fn();
+  assert.equal(core.getSelectedProvider(), 'codex');
+  await core.handleRawMessage({ type: 'selectProvider', provider: 'claude' }, 'sidebar');
+  const mRe = sbMsgs.at(-1);
+  if (mRe?.type === 'sidebarState') {
+    assert.equal(mRe.payload.selectedProvider, 'claude');
+    assert.equal(mRe.payload.context?.budget.budgetTokens, 90_000);
+    assert.equal(mRe.payload.otherProviderAlerts?.provider, 'antigravity');
+  }
+
+  // Partial startup init (codex already unavailable while claude/antigravity still initializing) MUST stay INIT, never flash NO PROVIDERS.
+  const partialInitObs = makeObsSnapshot(mkUnavail('codex'), undefined, nowMs, undefined, []);
+  assert.equal(buildStatusBarState(partialInitObs, monSnap).text, 'SENTRA · INIT');
+  assert.equal(buildSidebarViewModel(partialInitObs, monSnap, null).initializing, true);
+
+  // Mid-audit provider removal discards stale completion and resets auditState to idle.
+  let resolveMidAudit!: (r: HarnessAuditReport) => void;
+  let midAuditSnap = makeObsSnapshot(mkNominal('codex'), mkUnavail('claude'), nowMs, mkUnavail('antigravity'), ['codex']);
+  const midCore = new SentraUiCore({
+    observatory: { getSnapshot: () => midAuditSnap, onDidUpdate: () => () => {}, refresh: async () => midAuditSnap },
+    monitor: { getSnapshot: () => monSnap, onDidUpdate: () => () => {} },
+    runAudit: () => new Promise<HarnessAuditReport>((r) => { resolveMidAudit = r; }),
+    openFormattedReport: async () => {},
+    openDashboardSurface: () => {},
+    statusBar: { apply: () => {} },
+    getWorkspacePath: () => 'f:\\Sentra',
+    nowMs: () => nowMs,
+  });
+  const pendingAudit = midCore.triggerAudit();
+  assert.equal(midCore.getAuditState().status, 'running');
+  midAuditSnap = makeObsSnapshot(mkUnavail('codex'), mkUnavail('claude'), nowMs, mkUnavail('antigravity'), []);
+  resolveMidAudit(makeFakeAuditReport());
+  assert.equal(await pendingAudit, undefined);
+  assert.equal(midCore.getAuditState().status, 'idle');
+  midCore.dispose();
+
+  core.dispose();
 });
