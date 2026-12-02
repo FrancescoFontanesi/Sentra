@@ -1,6 +1,6 @@
-# Architecture Decision Records (ADR)
+# Sentra 0.1.0 — Architecture Decision Records (ADR)
 
-Indice sintetico dello sviluppo incrementale di Sentra.
+Indice degli Architecture Decision Records della release iniziale `0.1.0`. Torna all'[indice delle versioni](../README.md).
 
 | ID | Titolo | Stato | Riepilogo operativo |
 |---|---|---|---|

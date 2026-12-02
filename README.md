@@ -94,7 +94,7 @@ Run an on-demand, read-only audit (`Sentra: Open Harness Auditor` or `Sentra: Ru
 - **In-Memory Session State:** Telemetry is scoped to the current/most recent session per provider with no background database or cloud telemetry.
 - **Minimal Dependencies:** Single runtime dependency (`smol-toml`).
 
-Architecture Decision Records are documented in [`docs/ADR/README.md`](docs/ADR/README.md).
+Documentation is organized by release version in [`docs/README.md`](docs/README.md) (initial release ADRs in [`docs/0.1.0/README.md`](docs/0.1.0/README.md)).
 
 ---
 

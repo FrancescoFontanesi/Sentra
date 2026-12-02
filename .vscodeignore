@@ -1,6 +1,7 @@
 .vscode/**
 .gitignore
-docs/ADR/**
+docs/*.md
+docs/[0-9]*/**
 src/**
 test/**
 out/test/**

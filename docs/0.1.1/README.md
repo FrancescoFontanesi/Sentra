@@ -1,0 +1,22 @@
+# Sentra 0.1.1 — Maintenance & Post-Fixes (PF)
+
+Indice degli interventi di manutenzione pianificati per la release `0.1.1`. Torna all'[indice delle versioni](../README.md).
+
+## Lifecycle dei Post-Fix (PF)
+
+Ogni intervento di manutenzione segue un ciclo di vita strutturato in tre fasi:
+
+1. **Proposal** — Definizione del problema, perimetro, criteri di accettazione e creazione del documento `PF-XXX`.
+2. **Implementation** — Sviluppo dell'intervento e dei relativi test nel perimetro approvato.
+3. **Review, Validation & Closure** — Verifica, validazione end-to-end, aggiornamento dello stato del PF e chiusura dell'intervento.
+
+## Indice dei PF pianificati
+
+I singoli documenti `PF-XXX` verranno creati durante le rispettive fasi di **Proposal**.
+
+| ID | Titolo | Stato |
+|---|---|---|
+| PF-001 | Dynamic Provider Discovery | Planned |
+| PF-002 | Tracked Session Identity | Planned |
+| PF-003 | Claude Session Selection Stability | Planned |
+| PF-004 | Manual Context Capacity | Planned |
