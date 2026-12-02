@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -112,6 +113,8 @@ export interface TailActivityCacheEntry {
   mtimeMs: number;
   size: number;
   ino: bigint;
+  headHash?: string;
+  headLength?: number;
   lastActivityAtMs?: number;
   cwd?: string;
 }
@@ -124,7 +127,8 @@ const CLAUDE_WORKSPACE_PEEK_LIMIT = 15;
 const CLAUDE_TAIL_PEEK_LIMIT = 16;
 const CLAUDE_SUBAGENT_PEEK_LIMIT = 12;
 const ANTIGRAVITY_TAIL_PEEK_LIMIT = 16;
-const TAIL_PEEK_BYTES = 32 * 1024;
+const TAIL_PEEK_WINDOWS = [32 * 1024, 128 * 1024, 512 * 1024] as const;
+const TAIL_HEAD_BYTES = 256;
 const MAX_RECENT_QUOTA_SNAPSHOTS = 1000;
 
 function isProcessAlive(pid: number): boolean {
@@ -303,7 +307,7 @@ function extractClaudeActivityTs(obj: JsonObject): { ts?: number; cwd?: string }
     if (obj.isMeta === true) return { cwd };
     return { ts: parseTimestampMs(obj.timestamp), cwd };
   }
-  if (type === 'progress' || type === 'tool_result') {
+  if (type === 'tool_result') {
     return { ts: parseTimestampMs(obj.timestamp), cwd };
   }
   return { cwd };
@@ -317,66 +321,121 @@ function extractAntigravityActivityTs(obj: JsonObject): number | undefined {
   return undefined;
 }
 
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+interface TailPeekResult {
+  lastActivityAtMs?: number;
+  cwd?: string;
+  headHash?: string;
+  headLength?: number;
+  prevHeadMatched?: boolean;
+  readError?: boolean;
+}
+
 /**
- * Reads only the trailing slice (<= 32 KB) of an uncompressed JSONL file to locate the latest
- * verifiable user/agentic activity timestamp without parsing the full file.
+ * Progressively reads disjoint trailing slices (32 KB -> 128 KB -> 512 KB total cap) of an
+ * uncompressed JSONL file on a single FileHandle to locate the latest verifiable user/agentic
+ * activity timestamp, plus a 256-byte head hash as a lightweight heuristic for in-place rewrites.
  */
 async function peekLastActivityFromTail(
   filePath: string,
   size: number,
-  provider: ProviderId
-): Promise<{ lastActivityAtMs?: number; cwd?: string }> {
+  provider: ProviderId,
+  prevHead?: { hash: string; length: number }
+): Promise<TailPeekResult> {
   if (filePath.endsWith('.zst') || size <= 0) return {};
-  const start = Math.max(0, size - TAIL_PEEK_BYTES);
-  const len = size - start;
   let fh: fs.promises.FileHandle | undefined;
   try {
     fh = await fs.promises.open(filePath, 'r');
-    const buf = Buffer.allocUnsafe(len);
-    const { bytesRead } = await fh.read(buf, 0, len, start);
-    if (bytesRead <= 0) return {};
-    let text = buf.subarray(0, bytesRead).toString('utf8');
-    if (start > 0) {
-      const firstNl = text.indexOf('\n');
-      if (firstNl !== -1) text = text.slice(firstNl + 1);
-    }
-    const lines = text.split(/\r?\n/);
+
+    // Heuristic rewrite check: hash up to 256 bytes at offset 0 on the same FileHandle.
+    const headLen = Math.min(size, TAIL_HEAD_BYTES);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const { bytesRead: headRead } = await fh.read(headBuf, 0, headLen, 0);
+    const actualHead = headBuf.subarray(0, headRead);
+    const headHash = headRead > 0 ? sha256Hex(actualHead) : '';
+    const prevHeadMatched =
+      prevHead !== undefined
+        ? prevHead.length === 0 || (headRead >= prevHead.length && sha256Hex(actualHead.subarray(0, prevHead.length)) === prevHead.hash)
+        : undefined;
+
     let lastActivityAtMs: number | undefined;
     let cwd: string | undefined;
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      let obj: JsonObject | undefined;
-      try {
-        obj = asObj(JSON.parse(line));
-      } catch {
-        continue;
-      }
-      if (!obj) continue;
-      if (provider === 'codex') {
-        const ts = extractCodexActivityTs(obj);
-        if (ts !== undefined) {
-          lastActivityAtMs = ts;
-          break;
+    let prevStart = size;
+    let carry: Buffer = Buffer.alloc(0);
+
+    for (const winBytes of TAIL_PEEK_WINDOWS) {
+      const start = Math.max(0, size - winBytes);
+      const readLen = prevStart - start;
+      if (readLen <= 0) break;
+
+      const buf = Buffer.allocUnsafe(readLen);
+      const { bytesRead } = await fh.read(buf, 0, readLen, start);
+      if (bytesRead <= 0) break;
+
+      // Only stitch `carry` when the full requested slice was read (guards against concurrent truncation).
+      const slice = buf.subarray(0, bytesRead);
+      const chunk = carry.length > 0 && bytesRead === readLen ? Buffer.concat([slice, carry]) : slice;
+
+      let complete: Buffer;
+      if (start > 0) {
+        const firstNl = chunk.indexOf(0x0a);
+        if (firstNl === -1) {
+          carry = chunk;
+          prevStart = start;
+          continue;
         }
-      } else if (provider === 'antigravity') {
-        const ts = extractAntigravityActivityTs(obj);
-        if (ts !== undefined) {
-          lastActivityAtMs = ts;
-          break;
-        }
+        carry = chunk.subarray(0, firstNl);
+        complete = chunk.subarray(firstNl + 1);
       } else {
-        const res = extractClaudeActivityTs(obj);
-        if (!cwd && res.cwd) cwd = res.cwd;
-        if (lastActivityAtMs === undefined && res.ts !== undefined) {
-          lastActivityAtMs = res.ts;
-        }
-        if (lastActivityAtMs !== undefined && cwd) break;
+        carry = Buffer.alloc(0);
+        complete = chunk;
       }
+
+      if (complete.length > 0) {
+        const lines = complete.toString('utf8').split(/\r?\n/);
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          const line = lines[i]?.trim();
+          if (!line) continue;
+          let obj: JsonObject | undefined;
+          try {
+            obj = asObj(JSON.parse(line));
+          } catch {
+            continue;
+          }
+          if (!obj) continue;
+          if (provider === 'codex') {
+            const ts = extractCodexActivityTs(obj);
+            if (ts !== undefined) {
+              lastActivityAtMs = ts;
+              break;
+            }
+          } else if (provider === 'antigravity') {
+            const ts = extractAntigravityActivityTs(obj);
+            if (ts !== undefined) {
+              lastActivityAtMs = ts;
+              break;
+            }
+          } else {
+            const res = extractClaudeActivityTs(obj);
+            if (!cwd && res.cwd) cwd = res.cwd;
+            if (lastActivityAtMs === undefined && res.ts !== undefined) {
+              lastActivityAtMs = res.ts;
+            }
+            if (lastActivityAtMs !== undefined && cwd) break;
+          }
+        }
+      }
+
+      prevStart = start;
+      if (lastActivityAtMs !== undefined || start === 0) break;
     }
-    return { lastActivityAtMs, cwd };
+
+    return { lastActivityAtMs, cwd, headHash, headLength: headRead, prevHeadMatched };
   } catch {
-    return {};
+    return { readError: true };
   } finally {
     await fh?.close().catch(() => {});
   }
@@ -392,15 +451,44 @@ async function getCachedTailActivity(
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
     return { lastActivityAtMs: cached.lastActivityAtMs, cwd: cached.cwd };
   }
-  const res = await peekLastActivityFromTail(filePath, st.size, provider);
+  // Transient stat failure (`statMeta` returns all zeros): keep prior evidence without clobbering cache.
+  if (cached && st.mtimeMs === 0 && st.size === 0 && st.ino === 0n) {
+    return { lastActivityAtMs: cached.lastActivityAtMs, cwd: cached.cwd };
+  }
+
+  const sameAppendCandidate = Boolean(
+    cached && cached.ino === st.ino && st.size >= cached.size && cached.headHash !== undefined && cached.headLength !== undefined
+  );
+  const res = await peekLastActivityFromTail(
+    filePath,
+    st.size,
+    provider,
+    sameAppendCandidate ? { hash: cached!.headHash!, length: cached!.headLength! } : undefined
+  );
+
+  // Transient read error: preserve previously observed evidence and retry on the next refresh.
+  if (res.readError) {
+    return { lastActivityAtMs: cached?.lastActivityAtMs, cwd: cached?.cwd };
+  }
+
+  const isAppendOnly = sameAppendCandidate && res.prevHeadMatched === true;
+  const lastActivityAtMs = isAppendOnly
+    ? res.lastActivityAtMs !== undefined && cached!.lastActivityAtMs !== undefined
+      ? Math.max(res.lastActivityAtMs, cached!.lastActivityAtMs)
+      : (res.lastActivityAtMs ?? cached!.lastActivityAtMs)
+    : res.lastActivityAtMs;
+  const cwd = isAppendOnly ? (res.cwd ?? cached!.cwd) : res.cwd;
+
   cache?.set(filePath, {
     mtimeMs: st.mtimeMs,
     size: st.size,
     ino: st.ino,
-    lastActivityAtMs: res.lastActivityAtMs,
-    cwd: res.cwd,
+    headHash: res.headHash,
+    headLength: res.headLength,
+    lastActivityAtMs,
+    cwd,
   });
-  return res;
+  return { lastActivityAtMs, cwd };
 }
 
 function isRuntimeStatusActive(status?: string): boolean {
@@ -706,6 +794,7 @@ export async function selectClaudeSession(
     nowMs?: number;
     checkPidLiveness?: boolean;
     selectionPolicy?: SelectionPolicy;
+    currentSessionId?: string;
     tailCache?: Map<string, TailActivityCacheEntry>;
   } = {}
 ): Promise<SessionSelection> {
@@ -835,6 +924,9 @@ export async function selectClaudeSession(
     for (const sid of runtimeBySession.keys()) {
       if (transcriptById.has(sid)) candidateIds.add(sid);
     }
+    if (options.currentSessionId && transcriptById.has(options.currentSessionId)) {
+      candidateIds.add(options.currentSessionId);
+    }
 
     const evaluated = await Promise.all(
       [...candidateIds].map(async (id) => {
@@ -878,6 +970,11 @@ export async function selectClaudeSession(
       const sr = sourceRank(a.recencySource) - sourceRank(b.recencySource);
       if (sr !== 0) return sr;
       if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      if (options.currentSessionId) {
+        const aCur = a.sessionId === options.currentSessionId;
+        const bCur = b.sessionId === options.currentSessionId;
+        if (aCur !== bCur) return aCur ? -1 : 1;
+      }
       if (a.workspaceMatch !== b.workspaceMatch) return a.workspaceMatch ? -1 : 1;
       return a.sessionId.localeCompare(b.sessionId);
     });
@@ -1297,6 +1394,7 @@ export class ProviderSessionMonitor {
               ...this.options,
               workspace: this.workspace,
               nowMs: this.options.nowMs?.(),
+              currentSessionId: this.currentSelection?.sessionId,
               tailCache: this.tailActivityCache,
             });
 

@@ -442,3 +442,181 @@ test('Activity-first falls back explicitly to mtime_fallback when timestamps are
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('PF-003: Claude activity-first stays stable across >32KB lines, >512KB non-activity bursts, partial JSONL flushes, stale subagents, progress events, and cache rewrite invalidation', async () => {
+  const home = tmpDir('sentra-claude-pf003-');
+  const configDir = path.join(home, '.claude');
+  const claudeJson = path.join(home, '.claude.json');
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  try {
+    const projA = path.join(configDir, 'projects', 'F--Work-Active');
+    const projB = path.join(configDir, 'projects', 'F--Work-Hist');
+    const activePath = path.join(projA, 'c-active.jsonl');
+    const histPath = path.join(projB, 'c-hist.jsonl');
+
+    // Historical session B from 1 hour ago (with a small assistant line in its 32KB tail).
+    writeWithMtime(
+      histPath,
+      '{"type":"assistant","sessionId":"c-hist","uuid":"h1","cwd":"F:\\\\Work\\\\Hist","timestamp":"2026-12-02T11:00:00Z","message":{"id":"m-h1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20},"content":[]}}\n',
+      now - 3_600_000
+    );
+
+    // Active session A has a stale subagent from 2 hours ago AND a >32KB user event at 11:59:00Z.
+    writeWithMtime(
+      path.join(projA, 'c-active', 'subagents', 'agent-old.jsonl'),
+      '{"type":"assistant","sessionId":"c-active","uuid":"sa-old","cwd":"F:\\\\Work\\\\Active","timestamp":"2026-12-02T10:00:00Z","message":{"id":"m-sa","model":"claude-haiku-5-5","usage":{"input_tokens":10,"output_tokens":5},"content":[]}}\n',
+      now - 7_200_000
+    );
+    const bigUserPayload = '🚀é'.repeat(10 * 1024); // ~60 KB UTF-8 multibyte payload straddling the 32 KB boundary.
+    writeWithMtime(
+      activePath,
+      `{"type":"user","sessionId":"c-active","uuid":"u1","cwd":"F:\\\\Work\\\\Active","timestamp":"2026-12-02T11:59:00Z","message":{"role":"user","content":"${bigUserPayload}"}}\n`,
+      now - 60_000
+    );
+
+    const monitor = new ProviderSessionMonitor('claude', {
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Hist',
+      selectionPolicy: 'activity_first',
+      nowMs: () => now,
+    });
+
+    // 1. Cold start with a single 48KB user line (>32KB): progressive tail expansion finds 11:59:00Z immediately.
+    const r1 = await monitor.refresh();
+    assert.equal(r1.selection.sessionId, 'c-active');
+    assert.equal(r1.selection.reason, 'activity_recent');
+    assert.equal(r1.selection.candidates[0]?.updatedAtMs, Date.parse('2026-12-02T11:59:00Z'));
+
+    // 2. Append 100KB non-activity burst (api-request-shape + attachment) -> still c-active, never regresses to stale subagent or c-hist.
+    fs.appendFileSync(
+      activePath,
+      `{"type":"api-request-shape","sessionId":"c-active","shape":{"blob":"${'s'.repeat(60 * 1024)}"}}\n` +
+      `{"type":"attachment","sessionId":"c-active","data":"${'a'.repeat(40 * 1024)}"}\n`
+    );
+    const r2 = await monitor.refresh();
+    assert.equal(r2.switched, false);
+    assert.equal(r2.selection.sessionId, 'c-active');
+    assert.equal(r2.selection.candidates[0]?.updatedAtMs, Date.parse('2026-12-02T11:59:00Z'));
+
+    // 3. Append >512KB non-activity burst (exceeds physical 512KB tail cap) -> monotonic cache preserves 11:59:00Z and cwd!
+    fs.appendFileSync(
+      activePath,
+      `{"type":"attachment","sessionId":"c-active","data":"${'b'.repeat(560 * 1024)}"}\n`
+    );
+    const r3 = await monitor.refresh();
+    assert.equal(r3.switched, false);
+    assert.equal(r3.selection.sessionId, 'c-active');
+    assert.equal(r3.selection.workspace, 'F:\\Work\\Active');
+    assert.equal(r3.selection.candidates[0]?.updatedAtMs, Date.parse('2026-12-02T11:59:00Z'));
+
+    // 4. Append a partial/truncated mid-write JSONL line -> no oscillation, timestamp preserved.
+    fs.appendFileSync(activePath, '{"type":"assistant","sessionId":"c-active","timestamp":"2026-12-02T11:59:30Z","msg":');
+    const r4 = await monitor.refresh();
+    assert.equal(r4.switched, false);
+    assert.equal(r4.selection.sessionId, 'c-active');
+    assert.equal(r4.selection.candidates[0]?.updatedAtMs, Date.parse('2026-12-02T11:59:00Z'));
+
+    // 5. OQ1: Historical session receives a `progress` event at 11:59:55Z -> ignored, does NOT steal selection.
+    fs.appendFileSync(
+      histPath,
+      '{"type":"progress","sessionId":"c-hist","timestamp":"2026-12-02T11:59:55Z","data":{"type":"hook_progress"}}\n'
+    );
+    const r5 = await monitor.refresh();
+    assert.equal(r5.switched, false);
+    assert.equal(r5.selection.sessionId, 'c-active');
+
+    // 6. In-place rewrite of activePath with SAME inode and larger size (head bytes changed, no activity lines) -> cache invalidated!
+    const fd = fs.openSync(activePath, 'r+');
+    try {
+      const rewritten = `{"type":"cost-state","sessionId":"c-active","pad":"${'z'.repeat(700 * 1024)}"}\n`;
+      fs.writeSync(fd, rewritten, 0, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const r6 = await monitor.refresh();
+    assert.equal(r6.switched, true);
+    assert.equal(r6.selection.sessionId, 'c-hist');
+    assert.equal(r6.selection.reason, 'activity_recent');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('PF-003: Claude candidate stability prevents cost-state eviction, breaks exact ties on currentSessionId, switches immediately on newer authentic activity, and preserves Auditor workspace_first', async () => {
+  const home = tmpDir('sentra-claude-pf003-cand-');
+  const configDir = path.join(home, '.claude');
+  const claudeJson = path.join(home, '.claude.json');
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  try {
+    const projMain = path.join(configDir, 'projects', 'F--Work-Main');
+    const projOther = path.join(configDir, 'projects', 'F--Work-Other');
+
+    // Current session A has observed activity at 11:58:00Z (no live PID).
+    const activePath = path.join(projOther, 'c-current.jsonl');
+    writeWithMtime(
+      activePath,
+      '{"type":"assistant","sessionId":"c-current","uuid":"a1","cwd":"F:\\\\Work\\\\Other","timestamp":"2026-12-02T11:58:00Z","message":{"id":"m-cur","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10},"content":[]}}\n',
+      now - 120_000
+    );
+
+    const monitor = new ProviderSessionMonitor('claude', {
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Main',
+      selectionPolicy: 'activity_first',
+      nowMs: () => now,
+    });
+    const r1 = await monitor.refresh();
+    assert.equal(r1.selection.sessionId, 'c-current');
+
+    // 18 older sessions receive post-close `cost-state` writes with newer mtimes (pushing c-current outside top 16 by mtime).
+    for (let i = 0; i < 18; i += 1) {
+      writeWithMtime(
+        path.join(projMain, `c-old-${String(i).padStart(2, '0')}.jsonl`),
+        `{"type":"assistant","sessionId":"c-old-${i}","uuid":"o${i}","cwd":"F:\\\\Work\\\\Main","timestamp":"2026-12-02T10:00:00Z","message":{"id":"m-o${i}","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5},"content":[]}}\n` +
+        '{"type":"cost-state","totalCostUSD":0.1}\n',
+        now - 1_000 + i
+      );
+    }
+
+    // c-current stays in candidateIds and wins because 11:58:00Z > 10:00:00Z.
+    const r2 = await monitor.refresh();
+    assert.equal(r2.switched, false);
+    assert.equal(r2.selection.sessionId, 'c-current');
+
+    // OQ2: Another session in the open workspace has an EXACT millisecond tie (11:58:00Z) -> stays on c-current!
+    const tiedPath = path.join(projMain, 'c-tied.jsonl');
+    writeWithMtime(
+      tiedPath,
+      '{"type":"assistant","sessionId":"c-tied","uuid":"t1","cwd":"F:\\\\Work\\\\Main","timestamp":"2026-12-02T11:58:00Z","message":{"id":"m-t1","model":"claude-opus-5-5","usage":{"input_tokens":20,"output_tokens":5},"content":[]}}\n',
+      now - 500
+    );
+    const r3 = await monitor.refresh();
+    assert.equal(r3.switched, false);
+    assert.equal(r3.selection.sessionId, 'c-current');
+    assert.equal(r3.selection.ambiguous, true);
+
+    // Authentic newer activity on c-tied (11:58:01Z) -> switches immediately (no cooldown!).
+    fs.appendFileSync(
+      tiedPath,
+      '{"type":"user","sessionId":"c-tied","uuid":"t2","cwd":"F:\\\\Work\\\\Main","timestamp":"2026-12-02T11:58:01Z","message":{"role":"user","content":"next turn"}}\n'
+    );
+    const r4 = await monitor.refresh();
+    assert.equal(r4.switched, true);
+    assert.equal(r4.selection.sessionId, 'c-tied');
+
+    // Auditor workspace_first policy remains completely unaffected.
+    const audSel = await selectClaudeSession({
+      claudeConfigDir: configDir,
+      claudeJsonPath: claudeJson,
+      workspace: 'F:\\Work\\Main',
+      selectionPolicy: 'workspace_first',
+      nowMs: now,
+    });
+    assert.equal(audSel.reason, 'workspace_recent');
+    assert.equal(audSel.workspace, 'F:\\Work\\Main');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
