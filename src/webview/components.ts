@@ -108,7 +108,7 @@ export function createButton(
  * direction of travel while the indicator moves (Only One Chat timing: 220 ms, cubic-bezier(0.2, 0.8, 0.2, 1)).
  */
 const SI_CODES: Record<UiProviderId, string> = { codex: 'CDX', claude: 'CLD', antigravity: 'AGY' };
-const SI_SLIDE = { ms: 220, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' } as const;
+const SI_SLIDE = { ms: 220, easing: 'cubic-bezier(0.2, 0, 0, 1)' } as const;
 
 export class ProviderSelectorWidget {
   readonly element: HTMLElement;
@@ -297,6 +297,9 @@ export class ProviderSelectorWidget {
 export class NihilTickMeterWidget {
   readonly element: HTMLDivElement;
   private readonly cells: HTMLElement[] = [];
+  private lastLit = 0;
+  private lastKey: string | undefined;
+  private snapFrame = 0;
 
   constructor(private readonly count: number, ariaLabel: string) {
     this.element = el('div', 'nticks');
@@ -307,23 +310,41 @@ export class NihilTickMeterWidget {
     this.element.setAttribute('aria-valuemax', '100');
     for (let i = 0; i < count; i += 1) {
       const c = el('i');
-      c.style.transitionDelay = `${i * 10}ms`;
       this.cells.push(c);
       this.element.append(c);
     }
   }
 
-  update(percent: number | null, isCritical = false, isStale = false): void {
+  update(percent: number | null, isCritical = false, isStale = false, contextKey?: string): void {
+    const switched = contextKey !== undefined && this.lastKey !== undefined && contextKey !== this.lastKey;
+    this.lastKey = contextKey;
+
+    if (switched) {
+      cancelAnimationFrame(this.snapFrame);
+      this.element.classList.add('is-snap');
+      this.snapFrame = requestAnimationFrame(() => this.element.classList.remove('is-snap'));
+    }
+
     if (percent === null) {
       this.element.removeAttribute('aria-valuenow');
-      for (const c of this.cells) c.className = '';
+      for (const c of this.cells) {
+        c.style.transitionDelay = '0ms';
+        c.className = '';
+      }
+      this.lastLit = 0;
       return;
     }
+
     const clamped = Math.max(0, Math.min(100, percent));
     this.element.setAttribute('aria-valuenow', String(Math.round(clamped)));
     const lit = Math.round((clamped / 100) * this.count);
+    const rising = !switched && lit > this.lastLit;
+    const base = this.lastLit;
+    this.lastLit = lit;
+
     for (let i = 0; i < this.count; i += 1) {
       const c = this.cells[i]!;
+      c.style.transitionDelay = rising && i >= base && i < lit ? `${(i - base) * 4}ms` : '0ms';
       if (i < lit) {
         c.className = isStale ? 'stale' : isCritical ? 'crit' : 'on';
       } else {

@@ -199,6 +199,9 @@ test('parseWebviewMessage enforces strict allowlist and rejects malformed/untrus
   assert.equal(stepContextBudget(null, 399_700, 1), 416_000);
   assert.equal(stepContextBudget(null, null, 1), 32_000);
   assert.equal(stepContextBudget(9_984_000, null, 1), 9_984_000);
+  assert.equal(stepContextBudget(192_000, null, 1, 200_000), 200_000);
+  assert.equal(stepContextBudget(200_000, null, 1, 200_000), 200_000);
+  assert.equal(stepContextBudget(200_000, null, -1, 200_000), 192_000);
   assert.deepEqual(parseWebviewMessage({ type: 'setContextBudget', tokens: 288_000 }), { type: 'setContextBudget', tokens: 288_000 });
   assert.equal(parseWebviewMessage({ type: 'setContextBudget', tokens: 999 }), undefined);
   assert.equal(parseWebviewMessage({ type: 'setContextBudget', tokens: 1.5e3 + 0.5 }), undefined);
@@ -903,10 +906,10 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
     assert.equal(m2.payload.context.budget.theoreticalInputReductionPercent, 44.4);
   }
 
-  // PF-004 (OQ1): Context Budget is completely independent of contextWindowTokens (never capped by 400K window)
+  // Context Budget is capped to configured contextCapacity (400K) when set
   assert.deepEqual(promptProviders, ['codex']);
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 640_000 }, 'sidebar');
-  assert.equal(budgets.codex, 640_000);
+  assert.equal(budgets.codex, 400_000);
 
   // Wheel step from the sidebar writes the exact value for the selected provider only
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 128_000 }, 'sidebar');
@@ -1147,11 +1150,11 @@ test('setContextBudget pins writes to explicit provider and rejects malformed pr
     },
   });
 
-  // Switch active provider to claude, then deliver a delayed debounced wheel save pinned to codex (uncapped by codex's 200k capacity per PF-004 OQ1).
+  // Switch active provider to claude, then deliver a delayed debounced wheel save pinned to codex (clamped to codex's configured 200k capacity).
   await core.handleRawMessage({ type: 'selectProvider', provider: 'claude' }, 'sidebar');
   assert.equal(core.getSelectedProvider(), 'claude');
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 300_000, provider: 'codex' }, 'sidebar');
-  assert.deepEqual(written, [{ provider: 'codex', tokens: 300_000 }]);
+  assert.deepEqual(written, [{ provider: 'codex', tokens: 200_000 }]);
   core.dispose();
 });
 

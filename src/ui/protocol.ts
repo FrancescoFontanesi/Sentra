@@ -345,11 +345,13 @@ export const MAX_CONTEXT_BUDGET = 10_000_000;
 /**
  * Wheel/arrow step for the personal limit: snaps to the 32K grid, then moves one step.
  * With no limit set it starts from the current context (or 0).
+ * When `cap` (manual context capacity) is configured, never exceeds `cap`.
  */
 export function stepContextBudget(
   current: number | null,
   contextTokens: number | null,
-  dir: 1 | -1
+  dir: 1 | -1,
+  cap?: number | null
 ): number {
   const base = current ?? contextTokens ?? 0;
   const next =
@@ -357,7 +359,12 @@ export function stepContextBudget(
       ? Math.floor(base / CONTEXT_BUDGET_STEP) * CONTEXT_BUDGET_STEP + CONTEXT_BUDGET_STEP
       : Math.ceil(base / CONTEXT_BUDGET_STEP) * CONTEXT_BUDGET_STEP - CONTEXT_BUDGET_STEP;
   const gridTop = Math.floor(MAX_CONTEXT_BUDGET / CONTEXT_BUDGET_STEP) * CONTEXT_BUDGET_STEP;
-  return Math.min(gridTop, Math.max(CONTEXT_BUDGET_STEP, next));
+  const upper =
+    typeof cap === 'number' && Number.isFinite(cap) && cap >= 1_000
+      ? Math.min(gridTop, Math.floor(cap))
+      : gridTop;
+  const lower = Math.min(CONTEXT_BUDGET_STEP, upper);
+  return Math.min(upper, Math.max(lower, next));
 }
 
 const VALID_PROVIDERS = new Set<string>(['codex', 'claude', 'antigravity']);

@@ -305,7 +305,9 @@ export class SentraUiCore {
       case 'setContextBudget': {
         const target = msg.provider ?? this.selectedProvider;
         if (!target || !this.getDetectedProviders().includes(target)) break;
-        await this.deps.setContextBudget?.(target, msg.tokens);
+        const cap = this.deps.observatory.getSnapshot().providers[target].context.contextWindowTokens;
+        const clamped = typeof cap === 'number' && Number.isFinite(cap) && cap >= 1_000 ? Math.min(msg.tokens, cap) : msg.tokens;
+        await this.deps.setContextBudget?.(target, clamped);
         break;
       }
       case 'runAudit': {

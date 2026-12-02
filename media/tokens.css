@@ -88,8 +88,9 @@
   --dur-micro: 80ms;
   --dur-short: 160ms;
   --dur-medium: 240ms;
-  /* Stepped, never eased (Cyber Nihilism §6) */
+  /* Stepped 1-bit flash & unified HUD ease-out */
   --ease-step: steps(4, end);
+  --ease-hud: cubic-bezier(0.2, 0, 0, 1);
   /* Cyber Nihilism tempo tokens */
   --tempo-step: 60ms;
 }

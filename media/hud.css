@@ -24,6 +24,9 @@ body {
   container-name: hud;
   min-height: 100%;
 }
+#root[data-surface='sidebar'] {
+  height: 100%;
+}
 
 ::selection {
   background: var(--ink);
@@ -43,8 +46,10 @@ body {
   background: var(--line-strong);
   border: 2px solid var(--ground);
 }
-::-webkit-scrollbar-thumb:hover {
-  background: var(--ink);
+@media (hover: hover) {
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink);
+  }
 }
 
 /* ── Typography (Explicit Rajdhani HUD headers/KPIs + JetBrains Mono technical metadata) ── */
@@ -126,7 +131,7 @@ body {
    Mono 11px uppercase for labels and metadata, mono 13px for data, Rajdhani ≥16px for text and figures.
    The recent-context chart is the only flexible block: it absorbs the leftover height. ── */
 .shell--sidebar {
-  height: 100vh;
+  height: 100%;
   min-height: 0;
   overflow: hidden;
   padding: var(--space-3);
@@ -137,16 +142,19 @@ body {
 }
 .shell--sidebar[data-fit='overflow'] {
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .sb-banner:empty {
   display: none;
 }
-/* Compact tracked session identity (two typographic rows, no card/box) */
+/* Compact tracked session identity (two typographic rows, anchored by top hairline) */
 .sb-ident {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  border-top: var(--stroke-hairline) solid var(--line);
+  padding-top: var(--space-2);
 }
 .sb-ident__row {
   display: flex;
@@ -209,6 +217,7 @@ body {
 }
 .shell--sidebar:not([data-fit='0']) .sb-ident {
   gap: 0;
+  padding-top: var(--space-1);
 }
 [hidden] {
   display: none !important;
@@ -237,14 +246,14 @@ body {
   gap: var(--space-1);
   min-width: 0;
 }
-/* Section separators share the spare height with the chart: 16px of air at least, 40px at most per side */
+/* Section separators: controlled vertical air (13px–24px) so tall panels stay cohesive */
 .sb-div {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  flex: 1 1 auto;
-  min-height: calc(5px + 2 * var(--space-2));
-  max-height: calc(5px + 2 * var(--space-5));
+  flex: 0 1 24px;
+  min-height: 13px;
+  max-height: 24px;
 }
 .sb-sec__head {
   margin-bottom: var(--space-1);
@@ -358,6 +367,24 @@ body {
   margin-right: calc(-1 * var(--space-2));
   cursor: pointer;
 }
+.sb-limitbox .cn-btn--bare::before {
+  display: none;
+}
+@media (hover: hover) {
+  .sb-limitbox .cn-btn--bare:hover:not(:disabled) {
+    color: var(--ink);
+  }
+}
+.sb-limit-note,
+.sb-attn-note {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
 .sb-limit {
   position: relative;
   height: 8px;
@@ -370,6 +397,7 @@ body {
   top: 0;
   bottom: 0;
   left: 0;
+  transition: width 140ms var(--ease-hud), left 140ms var(--ease-hud);
 }
 .sb-limit__fill {
   background: var(--ink);
@@ -384,32 +412,43 @@ body {
   width: 1px;
   margin-left: -1px;
   background: var(--ink);
+  transition: left 140ms var(--ease-hud);
+}
+.sb-limit.is-snap .sb-limit__fill,
+.sb-limit.is-snap .sb-limit__over,
+.sb-limit.is-snap .sb-limit__tick {
+  transition: none;
 }
 
-/* Recent context chart */
+/* Recent context chart — stable height so unrelated line changes below don't squash/stretch the plot */
 .sb-chartbox {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  /* Grows faster than the separators, but never past ~36% of the width (180px at most) */
-  flex: 2 1 136px;
-  min-height: 80px;
-  max-height: min(180px, 36cqw + 40px);
+  flex: 1 1 140px;
+  min-height: 96px;
+  max-height: 156px;
 }
 .sb-chart {
   position: relative;
   flex: 1 1 auto;
-  min-height: 40px;
+  min-height: 64px;
 }
 .sb-chart__svg {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   display: block;
 }
 .sb-chart__tick {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10px;
   fill: var(--ink-muted);
+  paint-order: stroke;
+  stroke: var(--ground);
+  stroke-width: 3px;
+  stroke-linejoin: round;
 }
 
 /* Quota rows */
@@ -465,7 +504,7 @@ body {
   align-items: flex-start;
 }
 
-/* Fit levels (set by SidebarView.fit, cumulative): tighten, then move secondary lines to tooltips.
+/* Fit levels (set by SidebarView.fit, cumulative): gradual tightening before reducing KPIs.
    No figure, limit or condition title is ever removed. */
 .shell--sidebar[data-fit='1'],
 .shell--sidebar[data-fit='2'],
@@ -480,17 +519,19 @@ body {
   margin-bottom: 0;
 }
 .shell--sidebar:not([data-fit='0']) .sb-div {
-  min-height: 5px;
+  flex-basis: 13px;
+  min-height: 13px;
+  max-height: 13px;
 }
-.shell--sidebar:not([data-fit='0']) .sb-big__num {
+/* 2: reduce KPI scale & move attention details to tooltips */
+.shell--sidebar:is([data-fit='2'], [data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-big__num {
   font-size: 32px;
   line-height: 32px;
 }
-.shell--sidebar:not([data-fit='0']) .sb-big--md .sb-big__num {
+.shell--sidebar:is([data-fit='2'], [data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-big--md .sb-big__num {
   font-size: 24px;
   line-height: 24px;
 }
-/* 2: attention details move to tooltips */
 .shell--sidebar:is([data-fit='2'], [data-fit='3'], [data-fit='4'], [data-fit='5'], [data-fit='6'], [data-fit='overflow']) .sb-attn__item > .sb-text {
   display: none;
 }
@@ -708,19 +749,26 @@ body {
   text-transform: uppercase;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--dur-micro) var(--ease-step), color var(--dur-micro) var(--ease-step);
+  transition: background-color 140ms var(--ease-hud), color 140ms var(--ease-hud), transform 150ms var(--ease-hud);
 }
-.cn-btn:hover:not(:disabled) {
-  background: var(--ink);
-  color: var(--ground);
+@media (hover: hover) {
+  .cn-btn:hover:not(:disabled) {
+    background: var(--ink);
+    color: var(--ground);
+  }
+}
+.cn-btn:not(.cn-btn--bare):not(:disabled):active {
+  transform: scale(0.96);
 }
 .cn-btn--primary {
   background: var(--ink);
   color: var(--ground);
 }
-.cn-btn--primary:hover:not(:disabled) {
-  background: var(--ground);
-  color: var(--ink);
+@media (hover: hover) {
+  .cn-btn--primary:hover:not(:disabled) {
+    background: var(--ground);
+    color: var(--ink);
+  }
 }
 .cn-btn--bare {
   border-color: transparent;
@@ -736,20 +784,23 @@ body {
   transform: scaleX(0);
   transform-origin: left;
   z-index: -1;
+  transition: transform 150ms var(--ease-hud);
 }
-.cn-btn--bare:hover:not(:disabled),
+@media (hover: hover) {
+  .cn-btn--bare:hover:not(:disabled) {
+    background: transparent;
+    color: var(--ground);
+  }
+  .cn-btn--bare:hover:not(:disabled)::before {
+    transform: scaleX(1);
+  }
+}
 .cn-btn--bare:focus-visible:not(:disabled) {
   background: transparent;
   color: var(--ground);
 }
-.cn-btn--bare:hover:not(:disabled)::before,
 .cn-btn--bare:focus-visible:not(:disabled)::before {
   transform: scaleX(1);
-  animation: bare-wipe 180ms steps(8, end) both;
-}
-@keyframes bare-wipe {
-  from { transform: scaleX(0); }
-  to { transform: scaleX(1); }
 }
 .cn-btn:disabled {
   border-color: var(--ink-disabled);
@@ -967,12 +1018,18 @@ body {
   height: 40px;
   color: var(--ink-muted);
   cursor: pointer;
-  transition: background-color var(--dur-micro) var(--ease-step), color var(--dur-micro) var(--ease-step);
+  transition: background-color 140ms var(--ease-hud), color 140ms var(--ease-hud), transform 150ms var(--ease-hud);
 }
-.si__next:hover,
-.si__next:active {
+@media (hover: hover) {
+  .si__next:hover:not(:disabled) {
+    background: var(--ink);
+    color: var(--ground);
+  }
+}
+.si__next:not(:disabled):active {
   background: var(--ink);
   color: var(--ground);
+  transform: scale(0.96);
 }
 .si__next:focus-visible {
   outline: var(--stroke-focus) solid var(--ink);
@@ -999,21 +1056,21 @@ body {
   width: calc(100% / var(--si-count, 3));
   height: 3px;
   background: var(--ink);
-  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 220ms var(--ease-hud);
 }
 .si--static .si__namebox {
   cursor: default;
 }
 
 /* ── Sidebar opening sequence: animates the real sections, hairlines, and chart trace
-   using the same fluid curve as the Swiss Index. Static state = revealed (no-animation safe). ── */
+   using the shared --ease-hud curve. Static state = revealed (no-animation safe). ── */
 .sb-intro {
-  animation: sb-enter 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: sb-enter 220ms var(--ease-hud) both;
   animation-delay: var(--sb-delay, 0ms);
 }
 .sb-intro-rule .hud-rule {
   transform-origin: left center;
-  animation: sb-rule-draw 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: sb-rule-draw 240ms var(--ease-hud) both;
   animation-delay: var(--sb-delay, 0ms);
 }
 @keyframes sb-enter {
@@ -1039,8 +1096,8 @@ body {
 /* The context trace draws itself smoothly once */
 .sb-chart.is-intro .sb-chart__line {
   stroke-dasharray: 1;
-  animation: sb-trace 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  animation-delay: 90ms;
+  animation: sb-trace 380ms var(--ease-hud) both;
+  animation-delay: 80ms;
 }
 @keyframes sb-trace {
   from {
@@ -1051,7 +1108,7 @@ body {
   }
 }
 
-/* ── Nihil Vertical-Tick Segmented Meter (battery-telemetry.png CPU/RAM style) ── */
+/* ── Nihil Vertical-Tick Segmented Meter (GPU scaleY, zero layout reflow) ── */
 .nticks {
   display: grid;
   grid-template-columns: repeat(var(--nt-count, 20), minmax(0, 1fr));
@@ -1062,22 +1119,27 @@ body {
 .nticks i {
   display: block;
   width: 100%;
-  height: 3px;
+  height: 11px;
+  transform-origin: bottom;
+  transform: scaleY(0.27);
   background: var(--line-strong);
-  transition: height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 150ms var(--ease-hud), background-color 150ms var(--ease-hud);
 }
 .nticks i.on {
-  height: 10px;
+  transform: scaleY(0.91);
   background: var(--ink);
 }
 .nticks i.crit {
-  height: 11px;
+  transform: scaleY(1);
   background: var(--critical);
 }
 .nticks i.stale {
-  height: 6px;
+  transform: scaleY(0.55);
   background: transparent;
   border: 1px solid var(--ink-disabled);
+}
+.nticks.is-snap i {
+  transition: none !important;
 }
 
 /* ── Auditor KPI cell (retained for Harness Auditor view) ── */

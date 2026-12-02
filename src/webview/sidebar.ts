@@ -15,7 +15,7 @@ import {
   shortId,
   workspaceLabel,
 } from './components.js';
-import { animateCounter, reducedMotion, triggerPulseClass } from './motion.js';
+import { animateCounter, decodeElement, reducedMotion, triggerPulseClass } from './motion.js';
 
 // Plain-language consequence for each preventive rule; thresholds and evidence stay in the dashboard.
 const ALERT_DETAIL: Record<string, (a: AlertItemVM) => string> = {
@@ -66,6 +66,18 @@ function kv(label: string): { row: HTMLDivElement; value: HTMLSpanElement } {
   return { row, value };
 }
 
+const PROVIDER_PREFIX_RE: Record<UiProviderId, RegExp> = {
+  codex: /^codex\s*·\s*/i,
+  claude: /^claude(?:\s+code)?\s*·\s*/i,
+  antigravity: /^antigravity\s*·\s*/i,
+};
+
+function stripProviderPrefix(label: string, provider: UiProviderId | null): string {
+  if (!provider) return label;
+  const stripped = label.replace(PROVIDER_PREFIX_RE[provider], '').trim();
+  return stripped || label;
+}
+
 export class SidebarView {
   private readonly dial: ProviderSelectorWidget;
   private readonly identEl: HTMLDivElement;
@@ -82,6 +94,7 @@ export class SidebarView {
   private readonly ctxAside: HTMLSpanElement;
   private readonly ctxValueEl: HTMLSpanElement;
   private readonly limitBtn: HTMLButtonElement;
+  private readonly limitValEl: HTMLSpanElement;
   private readonly limitBar: HTMLDivElement;
   private readonly limitFill: HTMLDivElement;
   private readonly limitOver: HTMLDivElement;
@@ -113,7 +126,10 @@ export class SidebarView {
   private readonly telemetryNodes: HTMLElement[];
   private readonly shell: HTMLElement;
   private fitFrame = 0;
+  private limitSnapFrame = 0;
   private lastAttnSig = '';
+  private lastAttnDomSig = '';
+  private lastContextKey?: string;
   private lastVm?: SidebarViewModel;
   private pendingLimit: number | null = null;
   private pendingProvider: UiProviderId | null = null;
@@ -151,7 +167,7 @@ export class SidebarView {
     this.identWsGroup.append(this.identOtherWsEl, this.identWsEl);
 
     this.identBadges = el('div', 'sb-ident__badges');
-    this.identHistEl = createMark('HIST', 'outline');
+    this.identHistEl = createMark('HIST', 'muted');
     this.identHistEl.hidden = true;
     this.identStatusEl = createMark('');
     this.identBadges.append(this.identHistEl, this.identStatusEl);
@@ -177,10 +193,12 @@ export class SidebarView {
     const limitBox = el('div', 'sb-limitbox');
     limitBox.title = 'Scroll or use ↑ ↓ to change by 32K · click the value to type it';
     const limitRow = el('div', 'sb-kv');
-    this.limitBtn = createButton('Set limit', () => post({ type: 'promptContextBudget' }), {
+    this.limitValEl = el('span', undefined, 'Set limit');
+    this.limitBtn = createButton('', () => post({ type: 'promptContextBudget' }), {
       variant: 'bare',
       ariaLabel: 'Personal context limit. Click to type a value, arrow up or down to change by 32K',
     });
+    this.limitBtn.append('[ ', this.limitValEl, ' ]');
     limitRow.append(el('span', 'sb-kv__k', 'Personal limit'), this.limitBtn);
 
     this.limitBar = el('div', 'sb-limit');
@@ -248,7 +266,7 @@ export class SidebarView {
     this.attnIndexEl = this.attnTag.querySelector('b');
     this.attnAside = attn.aside;
     this.attnList = el('ul', 'sb-attn');
-    this.attnLackEl = el('p', 'sb-text');
+    this.attnLackEl = el('p', 'sb-attn-note');
     attn.root.append(this.attnLackEl, this.attnList);
 
     this.attnFoot = el('div', 'sb-foot');
@@ -340,12 +358,23 @@ export class SidebarView {
     this.updateHeader(vm);
     for (const node of this.telemetryNodes) node.hidden = !hasProvider;
     if (hasProvider) {
-      this.updateContext(vm);
-      this.updateRate(vm);
-      this.updateQuota(vm);
+      const ctxKey = `${vm.selectedProvider}:${vm.identity?.sessionId ?? ''}`;
+      const switched = this.lastContextKey !== undefined && this.lastContextKey !== ctxKey;
+      this.lastContextKey = ctxKey;
+      if (switched) {
+        cancelAnimationFrame(this.limitSnapFrame);
+        this.limitBar.classList.add('is-snap');
+        this.limitSnapFrame = requestAnimationFrame(() => this.limitBar.classList.remove('is-snap'));
+      }
+      this.updateContext(vm, ctxKey);
+      this.updateRate(vm, ctxKey);
+      this.updateQuota(vm, ctxKey);
       this.updateAttention(vm);
     }
     this.fit();
+    if (hasProvider && vm.series && vm.context) {
+      this.chart.update(vm.series, this.currentLimit(vm), vm.context.windowTokens);
+    }
     if (first) this.intro();
   }
 
@@ -370,24 +399,24 @@ export class SidebarView {
     };
 
     let step = 0;
+    if (!this.identEl.hidden) add(this.identEl, 'sb-intro', 25);
     secs.forEach((sec, i) => {
       if (sec.hidden) return;
-      const delay = 45 + step * 55;
+      const delay = 50 + step * 50;
       step += 1;
       add(divs[i], 'sb-intro-rule', Math.max(0, delay - 20));
       add(sec, 'sb-intro', delay);
-      if (i === 0) add(chartBox, 'sb-intro', delay + 25);
-      if (i === secs.length - 1) add(this.attnFoot, 'sb-intro', delay + 25);
+      if (i === 0) add(chartBox, 'sb-intro', delay + 20);
+      if (i === secs.length - 1) add(this.attnFoot, 'sb-intro', delay + 20);
     });
 
-    this.chart.element.classList.add('is-intro');
+    this.chart.playIntroOnce();
     window.setTimeout(() => {
       for (const node of animated) {
         node.classList.remove('sb-intro', 'sb-intro-rule');
         node.style.removeProperty('--sb-delay');
       }
-      this.chart.element.classList.remove('is-intro');
-    }, 750);
+    }, 650);
   }
 
   private updateHeader(vm: SidebarViewModel): void {
@@ -480,7 +509,9 @@ export class SidebarView {
     const vm = this.lastVm;
     if (!vm || !vm.selectedProvider || !vm.context) return;
     const targetProvider = vm.selectedProvider;
-    const next = stepContextBudget(this.currentLimit(vm), vm.context.currentTokens, dir);
+    const curLimit = this.currentLimit(vm);
+    const next = stepContextBudget(curLimit, vm.context.currentTokens, dir, vm.context.windowTokens);
+    if (next === curLimit) return;
     this.pendingLimit = next;
     this.pendingProvider = targetProvider;
     window.clearTimeout(this.pendingTimer);
@@ -489,9 +520,12 @@ export class SidebarView {
       this.pendingPostedAt = Date.now();
       this.post({ type: 'setContextBudget', tokens: next, provider: targetProvider });
     }, 400);
-    this.updateContext(vm);
+    this.updateContext(vm, this.lastContextKey, true);
     this.updateAttention(vm);
     this.fit();
+    if (vm.series && vm.context) {
+      this.chart.update(vm.series, this.currentLimit(vm), vm.context.windowTokens);
+    }
   }
 
   private currentLimit(vm: SidebarViewModel): number | null {
@@ -499,7 +533,7 @@ export class SidebarView {
     return vm.context && vm.context.budget.enabled && vm.context.budgetTokens ? vm.context.budgetTokens : null;
   }
 
-  private updateContext(vm: SidebarViewModel): void {
+  private updateContext(vm: SidebarViewModel, ctxKey = this.lastContextKey, animateLimit = false): void {
     const c = vm.context;
     const series = vm.series;
     if (!c || !series) return;
@@ -509,20 +543,35 @@ export class SidebarView {
 
     this.ctxAside.textContent = cur !== null && !c.isFromLatestInference ? 'From an earlier inference' : '';
     this.ctxValueEl.classList.toggle('crit-ink', over);
-    animateCounter(this.ctxValueEl, cur, (v) => fmtTokens(v));
+    animateCounter(this.ctxValueEl, cur, (v) => fmtTokens(v), '—', ctxKey);
 
-    this.limitBtn.textContent = limit !== null ? `[ ${fmtLimit(limit)} ]` : '[ Set limit ]';
-    this.limitBar.hidden = limit === null || cur === null;
-    if (limit !== null && cur !== null) {
-      // Leave headroom on the right so the limit tick never sits on the edge.
-      const scale = Math.max(limit * 1.25, cur * 1.05);
-      const pct = (v: number) => `${((v / scale) * 100).toFixed(2)}%`;
-      this.limitFill.style.width = pct(Math.min(cur, limit));
-      this.limitOver.style.left = pct(limit);
-      this.limitOver.style.width = over ? pct(cur - limit) : '0%';
-      this.limitTick.style.left = pct(limit);
+    const valText = limit !== null ? fmtLimit(limit) : 'Set limit';
+    this.limitBtn.setAttribute('aria-label', limit !== null ? `Personal context limit: ${valText}` : 'Set personal context limit');
+    this.limitValEl.classList.toggle('crit-ink', limit !== null);
+    decodeElement(this.limitValEl, valText, animateLimit, 6);
+    const cap = c.windowTokens !== null && c.windowTokens > 0 ? c.windowTokens : null;
+    this.limitBar.hidden = cur === null || (limit === null && cap === null);
+    if (cur !== null && (limit !== null || cap !== null)) {
+      // Scale to configured contextCapacity when set; otherwise leave headroom past the personal limit.
+      const scale =
+        cap !== null
+          ? Math.max(cap, cur, limit ?? 0)
+          : Math.max((limit as number) * 1.25, cur * 1.05);
+      const pct = (v: number) => `${Math.min(100, (v / scale) * 100).toFixed(2)}%`;
+      if (limit !== null) {
+        this.limitFill.style.width = pct(Math.min(cur, limit));
+        this.limitOver.style.left = pct(limit);
+        this.limitOver.style.width = over ? pct(cur - limit) : '0%';
+        this.limitTick.hidden = false;
+        this.limitTick.style.left = pct(limit);
+      } else {
+        this.limitFill.style.width = pct(cur);
+        this.limitOver.style.left = '0%';
+        this.limitOver.style.width = '0%';
+        this.limitTick.hidden = true;
+      }
     }
-    this.limitNoteEl.className = over ? 'sb-text crit-ink' : 'sb-text';
+    this.limitNoteEl.className = over ? 'sb-limit-note crit-ink' : 'sb-limit-note';
     this.limitNoteEl.textContent =
       limit === null
         ? 'No personal limit set'
@@ -535,14 +584,13 @@ export class SidebarView {
     const n = series.rawPointCount;
     this.chartCountEl.textContent = n > 0 ? `Last ${n}` : '';
     this.chartCountEl.title = `Last ${n} inference${n === 1 ? '' : 's'}`;
-    this.chart.update(series, limit, c.windowTokens);
   }
 
-  private updateRate(vm: SidebarViewModel): void {
+  private updateRate(vm: SidebarViewModel, ctxKey = this.lastContextKey): void {
     const br = vm.burnRate;
     if (!br) return;
     this.rateAside.textContent = br.coverage === 'partial' ? 'Last 5 min · partial data' : 'Last 5 min';
-    animateCounter(this.rateValueEl, br.inputPerMin, (v) => fmtTokens(v));
+    animateCounter(this.rateValueEl, br.inputPerMin, (v) => fmtTokens(v), '—', ctxKey);
 
     const ipm = br.inferencesPerMin;
     this.rateSplitEl.replaceChildren();
@@ -572,7 +620,7 @@ export class SidebarView {
     this.cachedEl.textContent = fmtTokens(br.cacheReadPerMin);
   }
 
-  private updateQuota(vm: SidebarViewModel): void {
+  private updateQuota(vm: SidebarViewModel, ctxKey = this.lastContextKey): void {
     const sub = vm.subscription;
     if (!sub) return;
     const disabled = Boolean(sub.disabled);
@@ -628,10 +676,11 @@ export class SidebarView {
       const unavailable = w.isStale || w.resetPassed;
       const left = w.remainingPercent ?? (w.usedPercent !== null ? 100 - w.usedPercent : null);
       const crit = w.alertSeverity === 'critical';
-      row.label.textContent = w.resetsAtMs !== undefined && !unavailable ? `${w.label} · resets ${fmtClock(w.resetsAtMs)}` : w.label;
+      const cleanLabel = stripProviderPrefix(w.label, vm.selectedProvider);
+      row.label.textContent = w.resetsAtMs !== undefined && !unavailable ? `${cleanLabel} · resets ${fmtClock(w.resetsAtMs)}` : cleanLabel;
       row.value.className = crit ? 'sb-kv__v crit-ink' : 'sb-kv__v';
       row.value.textContent = unavailable ? 'Unavailable' : left !== null ? `${left.toFixed(0)}% left` : '—';
-      row.meter.update(unavailable ? null : left, crit);
+      row.meter.update(unavailable ? null : left, crit, false, ctxKey);
     }
   }
 
@@ -652,21 +701,42 @@ export class SidebarView {
     // Critical first, so folding under "+N more" never hides one before a warning.
     items.sort((x, y) => Number(y.crit) - Number(x.crit));
 
-    // Unevaluable checks are reported, never folded into "none".
+    // Unevaluable checks are reported explicitly and never folded into "All clear".
     const lacking = vm.notEvaluableCount;
-    this.attnAside.textContent = items.length > 0 ? '' : 'None';
-    this.attnLackEl.hidden = lacking === 0;
-    this.attnLackEl.textContent = `${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
+    const hasInspectableSession =
+      vm.identity !== null &&
+      vm.identity.status !== 'no_session' &&
+      vm.identity.status !== 'unavailable' &&
+      vm.identity.status !== 'initializing';
+
+    if (items.length > 0) {
+      this.attnAside.textContent = '';
+      this.attnLackEl.hidden = lacking === 0;
+      this.attnLackEl.textContent = `□ ${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
+    } else if (lacking > 0) {
+      this.attnAside.textContent = `${lacking} not evaluable`;
+      this.attnLackEl.hidden = false;
+      this.attnLackEl.textContent = `□ ${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
+    } else {
+      this.attnAside.textContent = 'All clear';
+      this.attnLackEl.hidden = false;
+      this.attnLackEl.textContent = '■ All checks nominal';
+    }
+
     this.attnList.hidden = items.length === 0;
-    this.attnFoot.hidden = items.length === 0;
-    this.attnList.replaceChildren(
-      ...items.map((it) => {
-        const li = el('li', it.crit ? 'sb-attn__item is-crit' : 'sb-attn__item');
-        li.title = it.detail; // still readable when a fit level hides the detail line
-        li.append(el('span', 'sb-attn__glyph', it.crit ? '×' : '▲'), el('span', 'sb-strong', it.title), el('span', 'sb-text', it.detail));
-        return li;
-      })
-    );
+    this.attnFoot.hidden = !hasInspectableSession;
+    const domSig = items.map((it) => `${it.crit ? 1 : 0}:${it.title}:${it.detail}`).join('|');
+    if (domSig !== this.lastAttnDomSig) {
+      this.lastAttnDomSig = domSig;
+      this.attnList.replaceChildren(
+        ...items.map((it) => {
+          const li = el('li', it.crit ? 'sb-attn__item is-crit' : 'sb-attn__item');
+          li.title = it.detail; // still readable when a fit level hides the detail line
+          li.append(el('span', 'sb-attn__glyph', it.crit ? '×' : '▲'), el('span', 'sb-strong', it.title), el('span', 'sb-text', it.detail));
+          return li;
+        })
+      );
+    }
 
     const sig = items.map((it) => it.title).join('|');
     if (sig && sig !== this.lastAttnSig) {

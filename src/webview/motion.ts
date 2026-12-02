@@ -96,7 +96,7 @@ function decodeFrame(text: string, p: number): string {
  * settles left-to-right through 1-bit technical glyphs ONLY when `text` actually changes.
  * Always writes final exact text via `textContent`.
  */
-export function decodeElement(element: HTMLElement, nextText: string, animate = true): void {
+export function decodeElement(element: HTMLElement, nextText: string, animate = true, stepCount = 10): void {
   const prev = decodeHandles.get(element);
   if (prev?.target === nextText) return;
   prev?.stop();
@@ -109,7 +109,7 @@ export function decodeElement(element: HTMLElement, nextText: string, animate = 
   }
 
   const stop = runSteps(
-    10,
+    stepCount,
     TEMPO.tick,
     (p) => {
       element.textContent = decodeFrame(nextText, p);
@@ -120,18 +120,21 @@ export function decodeElement(element: HTMLElement, nextText: string, animate = 
   decodeHandles.set(element, { stop, target: nextText });
 }
 
-const counterState = new WeakMap<HTMLElement, { current: number; target: number; stop: () => void }>();
+const counterState = new WeakMap<HTMLElement, { current: number; target: number; key: string | undefined; stop: () => void }>();
 
 /**
  * Numeric Counter (`Only One Chat/webview/motion.tsx` `Counter`):
  * steps from the previous numeric value to `nextValue` (never resetting to 0),
  * landing cleanly on the exact observed value.
+ * When `contextKey` changes (provider or session switch), cancels any in-flight animation
+ * and snaps immediately without interpolating across different sessions.
  */
 export function animateCounter(
   element: HTMLElement,
   nextValue: number | null,
   format: (v: number) => string,
-  emptyText = '—'
+  emptyText = '—',
+  contextKey?: string
 ): void {
   const prev = counterState.get(element);
   if (nextValue === null) {
@@ -141,20 +144,21 @@ export function animateCounter(
     return;
   }
 
-  if (!prev) {
+  if (!prev || prev.key !== contextKey) {
+    prev?.stop();
     element.textContent = format(nextValue);
-    counterState.set(element, { current: nextValue, target: nextValue, stop: () => {} });
+    counterState.set(element, { current: nextValue, target: nextValue, key: contextKey, stop: () => {} });
     return;
   }
 
   if (prev.target === nextValue) return;
   prev.stop();
   const from = prev.current;
-  const entry = { current: from, target: nextValue, stop: () => {} };
+  const entry = { current: from, target: nextValue, key: contextKey, stop: () => {} };
   counterState.set(element, entry);
 
   // Short, fluid ease-out counter on live updates (never resets to 0, lands on exact observed value).
-  entry.stop = runSteps(1, 240, (p) => {
+  entry.stop = runSteps(1, 200, (p) => {
     const eased = p >= 1 ? 1 : 1 - (1 - p) ** 3;
     entry.current = p >= 1 ? nextValue : from + (nextValue - from) * eased;
     element.textContent = format(entry.current);

@@ -12,11 +12,10 @@ Ogni intervento di manutenzione segue un ciclo di vita strutturato in tre fasi:
 
 ## Indice dei PF (`0.1.1`)
 
-Tutti e quattro i post-fix pianificati per `0.1.1` risultano `Closed`.
-
 | ID | Titolo | Stato |
 |---|---|---|
 | [PF-001](PF-001-dynamic-provider-discovery.md) | Dynamic Provider Discovery | Closed |
 | [PF-002](PF-002-tracked-session-identity.md) | Tracked Session Identity | Closed |
 | [PF-003](PF-003-claude-session-selection-stability.md) | Claude Session Selection Stability | Closed |
 | [PF-004](PF-004-manual-context-capacity.md) | Manual Context Capacity | Closed |
+| [PF-005](PF-005-sidebar-visual-motion-refinement.md) | Sidebar Visual & Motion Refinement | Closed |

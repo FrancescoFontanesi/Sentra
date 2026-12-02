@@ -1,6 +1,7 @@
 // Thin VS Code integration shell wiring `SentraUiCore` to StatusBar, Sidebar WebviewView, and singleton Dashboard WebviewPanel.
 
 import * as vscode from 'vscode';
+import { normalizeContextCapacity } from '../observatory/metrics';
 import { formatAuditReportJson, formatAuditReportMarkdown } from '../auditor/report.js';
 import type { AuditOptions, HarnessAuditReport } from '../auditor/types.js';
 import type { MonitoringListener } from '../monitoring/monitoring.js';
@@ -60,13 +61,22 @@ export class SentraUiController implements vscode.Disposable {
       return typeof v === 'number' && Number.isFinite(v) && v >= 1000 ? Math.round(v) : null;
     };
 
+    const readCapacity = (provider: UiProviderId): number | undefined => {
+      const v = vscode.workspace.getConfiguration('sentra').get<unknown>(`contextCapacity.${provider}`, null);
+      return normalizeContextCapacity(v);
+    };
+
     const promptBudget = async (provider: UiProviderId): Promise<void> => {
       const label = PROVIDER_LABELS[provider];
       const current = readBudget(provider);
+      const cap = readCapacity(provider);
+      const maxTokens = cap ?? 10_000_000;
       const raw = await vscode.window.showInputBox({
         title: `Sentra — Context Budget (${label})`,
         prompt:
-          'Set a personal per-inference context token ceiling (e.g. 120k, 150000). Leave empty or enter off to disable.',
+          cap !== undefined
+            ? `Set a personal per-inference context token ceiling (max ${cap.toLocaleString('en-US')} tokens, configured capacity). Leave empty or enter off to disable.`
+            : 'Set a personal per-inference context token ceiling (e.g. 120k, 150000). Leave empty or enter off to disable.',
         placeHolder: '120k',
         value: current !== null ? `${Math.round(current / 1000)}k` : '',
         validateInput: (val) => {
@@ -77,7 +87,11 @@ export class SentraUiController implements vscode.Disposable {
           const mult = m[2] === 'm' ? 1_000_000 : m[2] === 'k' ? 1_000 : 1;
           const n = Math.round(Number(m[1]) * mult);
           if (!Number.isFinite(n) || n < 1000) return 'Budget must be at least 1,000 tokens.';
-          if (n > 10_000_000) return 'Budget cannot exceed 10,000,000 tokens.';
+          if (n > maxTokens) {
+            return cap !== undefined
+              ? `Budget cannot exceed configured context capacity (${cap.toLocaleString('en-US')} tokens).`
+              : 'Budget cannot exceed 10,000,000 tokens.';
+          }
           return undefined;
         },
       });
@@ -88,7 +102,7 @@ export class SentraUiController implements vscode.Disposable {
         const m = /^(\d+(?:\.\d+)?)\s*(k|m)?$/.exec(t);
         if (m) {
           const mult = m[2] === 'm' ? 1_000_000 : m[2] === 'k' ? 1_000 : 1;
-          next = Math.round(Number(m[1]) * mult);
+          next = Math.min(maxTokens, Math.round(Number(m[1]) * mult));
         }
       }
       await writeBudget(provider, next);
@@ -96,9 +110,11 @@ export class SentraUiController implements vscode.Disposable {
 
     const writeBudget = async (provider: UiProviderId, next: number | null): Promise<void> => {
       try {
+        const cap = readCapacity(provider);
+        const clamped = next !== null && cap !== undefined ? Math.min(next, cap) : next;
         await vscode.workspace
           .getConfiguration('sentra')
-          .update(`contextBudget.${provider}`, next, vscode.ConfigurationTarget.Global);
+          .update(`contextBudget.${provider}`, clamped, vscode.ConfigurationTarget.Global);
         this.core.onConfigChanged();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

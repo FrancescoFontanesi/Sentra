@@ -88,7 +88,7 @@ Run an on-demand, read-only audit (`Sentra: Open Harness Auditor` or `Sentra: Ru
 | `sentra.contextBudget.antigravity` | `number \| null` | `null` | Personal per-inference context token ceiling for Antigravity (min `1000`, `null` disables) |
 | `sentra.subscriptionQuota.enabled` | `boolean` | `true` | Enable Subscription Quota monitoring and display globally (disabling also stops Antigravity CLI `/quota` polling) |
 
-**Context Capacity vs. Context Budget:** `sentra.contextCapacity.*` and `sentra.contextBudget.*` are independent settings. Context Capacity defines the model's context window ceiling used exclusively to compute context occupancy and evaluate `context_pressure` (no automatic capacity detection or fallback is performed). Context Budget defines your personal per-inference token limit and is never capped or modified by Context Capacity. Both update live without restarting the extension.
+**Context Capacity vs. Context Budget:** `sentra.contextCapacity.*` defines the model's context window ceiling used to compute context occupancy, evaluate `context_pressure` (no automatic detection or fallback is performed), scale the Sidebar context meter, and bound increases to `sentra.contextBudget.*` when configured. Both update live without restarting the extension.
 
 ---
 

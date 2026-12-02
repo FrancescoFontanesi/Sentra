@@ -8,7 +8,8 @@ function niceMax(val: number): number {
   if (val <= 0) return 1000;
   const pow = Math.pow(10, Math.floor(Math.log10(val)));
   const norm = val / pow;
-  const step = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+  const steps = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+  const step = steps.find((s) => norm <= s) ?? 10;
   return step * pow;
 }
 
@@ -87,26 +88,77 @@ function overHatch(svg: SVGSVGElement, id: string): string {
   return `url(#${id})`;
 }
 
-// Short axis labels that fit a 36px gutter: 250K, 1.2M.
-function fmtAxis(v: number): string {
-  return v >= 1_000_000 ? `${+(v / 1_000_000).toFixed(1)}M` : `${Math.round(v / 1_000)}K`;
-}
+const SIDEBAR_AUTOZOOM_RATIO = 1.6;
 
 /**
- * Sidebar trace of recent context per inference: ink line, red dashed personal limit, red area above it.
- * Fills whatever height its host gets (the host is the flexible part of the sidebar column).
+ * Persistent Sidebar SVG context trace: builds the SVG shell once and updates only
+ * changed line/marker attributes on subsequent ticks or resizes (zero DOM teardown).
  */
 export class RecentContextChart {
   readonly element: HTMLDivElement;
+  private readonly emptyEl: HTMLParagraphElement;
+  private readonly svg: SVGSVGElement;
+  private readonly gridBase: SVGLineElement;
+  private readonly gridTop: SVGLineElement;
+  private readonly winLine: SVGLineElement;
+  private readonly winLabel: SVGTextElement;
+  private readonly limitFill: SVGPathElement;
+  private readonly limitLine: SVGLineElement;
+  private readonly tracePath: SVGPathElement;
+  private readonly endDot: SVGRectElement;
   private last?: { series: DownsampledSeriesVM; limit: number | null; windowTokens: number | null };
+  private lastFrameKey = '';
+  private introPlayed = false;
 
   constructor() {
     this.element = el('div', 'sb-chart');
+    this.emptyEl = el('p', 'sb-text', 'No inferences observed yet');
+    this.emptyEl.hidden = true;
+
+    this.svg = svgEl('svg', { class: 'sb-chart__svg', role: 'img' });
+    const hatchFill = overHatch(this.svg, 'sb-over');
+    this.gridBase = svgEl('line', { stroke: 'var(--line)', 'stroke-width': 1 });
+    this.gridTop = svgEl('line', { stroke: 'var(--grid)', 'stroke-width': 1 });
+    this.winLine = svgEl('line', { stroke: 'var(--line-strong)', 'stroke-width': 1, 'stroke-dasharray': '4 3' });
+    this.winLabel = svgEl('text', { class: 'sb-chart__tick', 'text-anchor': 'end' });
+    this.limitFill = svgEl('path', { fill: hatchFill, stroke: 'none' });
+    this.limitLine = svgEl('line', { stroke: 'var(--critical)', 'stroke-width': 1, 'stroke-dasharray': '4 4' });
+    this.tracePath = svgEl('path', {
+      class: 'sb-chart__line',
+      pathLength: 1,
+      fill: 'none',
+      stroke: 'var(--ink)',
+      'stroke-width': 1.5,
+      'stroke-linejoin': 'round',
+    });
+    this.endDot = svgEl('rect', { width: 6, height: 6 });
+
+    this.svg.append(
+      this.gridBase,
+      this.gridTop,
+      this.winLine,
+      this.winLabel,
+      this.limitFill,
+      this.limitLine,
+      this.tracePath,
+      this.endDot
+    );
+    this.svg.style.display = 'none';
+    this.element.append(this.emptyEl, this.svg);
+
     if (typeof ResizeObserver !== 'undefined') {
       new ResizeObserver(() => {
         if (this.last) this.update(this.last.series, this.last.limit, this.last.windowTokens);
       }).observe(this.element);
     }
+  }
+
+  /** Plays the one-shot SVG trace reveal once per load (persistent path never replays on redraw). */
+  playIntroOnce(): void {
+    if (this.introPlayed) return;
+    this.introPlayed = true;
+    this.element.classList.add('is-intro');
+    window.setTimeout(() => this.element.classList.remove('is-intro'), 520);
   }
 
   update(series: DownsampledSeriesVM, limit: number | null, windowTokens: number | null = null): void {
@@ -123,73 +175,116 @@ export class RecentContextChart {
     this.element.dataset.sig = sig;
 
     if (!series.hasValidContextPoints) {
-      this.element.replaceChildren(el('p', 'sb-text', 'No inferences observed yet'));
+      this.emptyEl.hidden = false;
+      this.svg.style.display = 'none';
       return;
     }
+    this.emptyEl.hidden = true;
+    this.svg.style.display = 'block';
 
     let maxObs = 0;
-    for (const p of pts) if (p.totalInputTokens !== null && p.totalInputTokens > maxObs) maxObs = p.totalInputTokens;
+    let minObs = Infinity;
+    for (const p of pts) {
+      if (p.totalInputTokens === null) continue;
+      if (p.totalInputTokens > maxObs) maxObs = p.totalInputTokens;
+      if (p.totalInputTokens < minObs) minObs = p.totalInputTokens;
+    }
+    if (!Number.isFinite(minObs)) minObs = 0;
     const validWindow = windowTokens !== null && windowTokens > 0 ? windowTokens : null;
-    const yMax = niceMax(Math.max(maxObs, limit ?? 0, validWindow ?? 0));
-    const padL = 36;
-    const padR = 4;
-    const padT = validWindow !== null && validWindow >= yMax * 0.8 ? 14 : H < 48 ? 6 : 8;
-    const padB = H < 48 ? 6 : 8;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
+
+    const limitInScale = limit !== null && (maxObs === 0 || limit <= maxObs * SIDEBAR_AUTOZOOM_RATIO);
+    const windowInScale = validWindow !== null && (maxObs === 0 || validWindow <= maxObs * SIDEBAR_AUTOZOOM_RATIO);
+    const inScaleMax = Math.max(
+      maxObs,
+      limitInScale && limit !== null ? limit : 0,
+      windowInScale && validWindow !== null ? validWindow : 0
+    );
+
+    const windowMode: 'none' | 'inscale' | 'offscale' =
+      validWindow === null ? 'none' : windowInScale ? 'inscale' : 'offscale';
+    const limitMode: 'none' | 'inscale' | 'offscale' =
+      limit === null ? 'none' : limitInScale ? 'inscale' : 'offscale';
+
+    let yMax: number;
+    if (windowInScale && validWindow !== null && validWindow >= inScaleMax) {
+      yMax = validWindow;
+    } else if (limitInScale && limit !== null && limit >= inScaleMax) {
+      yMax = inScaleMax * 1.08;
+    } else {
+      yMax = Math.max(1000, inScaleMax * 1.08);
+    }
+
+    // In pure sparkline auto-zoom (neither limit nor window in scale), avoid wasting the bottom half when minObs is high.
+    const yMin =
+      !limitInScale && !windowInScale && maxObs > minObs && minObs > maxObs * 0.4
+        ? Math.floor(minObs * 0.85)
+        : 0;
+    const ySpan = Math.max(1, yMax - yMin);
+
+    const padT = 14;
+    const padB = 4;
+    const plotH = Math.max(12, H - padT - padB);
     const maxIdx = Math.max(1, series.rawPointCount - 1);
-    const xAt = (idx: number) => padL + (series.rawPointCount <= 1 ? plotW : (idx / maxIdx) * plotW);
-    const yAt = (v: number) => padT + plotH - (Math.max(0, v) / yMax) * plotH;
+    const xAt = (idx: number) => (series.rawPointCount <= 1 ? W : (idx / maxIdx) * W);
+    const yAt = (v: number) => padT + plotH - (Math.max(0, v - yMin) / ySpan) * plotH;
 
-    const svg = svgEl('svg', {
-      class: 'sb-chart__svg',
-      viewBox: `0 0 ${W} ${H}`,
-      width: W,
-      height: H,
-      role: 'img',
-      'aria-label': `Context per inference over the last ${series.rawPointCount} inferences`,
-    });
+    this.svg.setAttribute('aria-label', `Context per inference over the last ${series.rawPointCount} inferences`);
 
-    for (const frac of H >= 72 ? [0, 0.5, 1] : [0, 1]) {
-      const y = yAt(yMax * frac);
-      svg.append(
-        svgEl('line', { x1: padL, x2: W - padR, y1: y, y2: y, stroke: frac === 0 ? 'var(--line)' : 'var(--grid)', 'stroke-width': 1 })
-      );
-      const lbl = svgEl('text', { x: padL - 8, y: y + 4, class: 'sb-chart__tick', 'text-anchor': 'end' });
-      lbl.textContent = frac === 0 ? '0' : fmtAxis(yMax * frac);
-      svg.append(lbl);
+    // Update frame & grid geometry only when container dimensions change.
+    const frameKey = `${W}x${H}`;
+    if (frameKey !== this.lastFrameKey) {
+      this.lastFrameKey = frameKey;
+      this.svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+      this.svg.setAttribute('width', String(W));
+      this.svg.setAttribute('height', String(H));
+      const baseY = (padT + plotH).toFixed(1);
+      const topY = padT.toFixed(1);
+      for (const line of [this.gridBase, this.gridTop, this.winLine, this.limitLine]) {
+        line.setAttribute('x1', '0');
+        line.setAttribute('x2', String(W));
+      }
+      this.gridBase.setAttribute('y1', baseY);
+      this.gridBase.setAttribute('y2', baseY);
+      this.gridTop.setAttribute('y1', topY);
+      this.gridTop.setAttribute('y2', topY);
+      this.winLabel.setAttribute('x', String(W - 2));
     }
 
-    if (validWindow !== null) {
+    // Draw dashed reference lines ONLY when their value is in true mathematical scale (never at fake Y coordinates).
+    const topHasWindowLine = windowMode === 'inscale' && validWindow === yMax;
+    this.gridTop.style.display = topHasWindowLine ? 'none' : '';
+
+    if (validWindow !== null && windowMode === 'inscale') {
       const wy = yAt(validWindow);
-      svg.append(
-        svgEl('line', {
-          x1: padL,
-          x2: W - padR,
-          y1: wy.toFixed(1),
-          y2: wy.toFixed(1),
-          stroke: 'var(--line-strong)',
-          'stroke-width': 1,
-          'stroke-dasharray': '4 3',
-        })
-      );
-      const wl = svgEl('text', {
-        x: W - padR,
-        y: Math.max(10, wy - 4).toFixed(1),
-        class: 'sb-chart__tick',
-        'text-anchor': 'end',
-      });
-      wl.textContent = `WINDOW ${fmtTokens(validWindow)}`;
-      svg.append(wl);
+      const wyStr = wy.toFixed(1);
+      this.winLine.style.display = '';
+      this.winLine.setAttribute('y1', wyStr);
+      this.winLine.setAttribute('y2', wyStr);
+      this.winLabel.style.display = '';
+      this.winLabel.setAttribute('y', Math.max(10, wy - 3).toFixed(1));
+      this.winLabel.textContent = `WINDOW ${fmtTokens(validWindow)}`;
+    } else if (validWindow !== null && windowMode === 'offscale') {
+      this.winLine.style.display = 'none';
+      this.winLabel.style.display = '';
+      this.winLabel.setAttribute('y', '10');
+      this.winLabel.textContent = `↑ WINDOW ${fmtTokens(validWindow)}`;
+    } else {
+      this.winLine.style.display = 'none';
+      this.winLabel.style.display = 'none';
     }
 
-    if (limit !== null) {
+    if (limit !== null && limitMode === 'inscale') {
       const fill = buildOverBudgetFillPath(pts, limit, xAt, yAt);
-      if (fill) svg.append(svgEl('path', { d: fill, fill: overHatch(svg, 'sb-over'), stroke: 'none' }));
+      this.limitFill.style.display = fill ? '' : 'none';
+      if (fill) this.limitFill.setAttribute('d', fill);
       const ly = yAt(limit);
-      svg.append(
-        svgEl('line', { x1: padL, x2: W - padR, y1: ly, y2: ly, stroke: 'var(--critical)', 'stroke-width': 1, 'stroke-dasharray': '4 4' })
-      );
+      const lyStr = ly.toFixed(1);
+      this.limitLine.style.display = '';
+      this.limitLine.setAttribute('y1', lyStr);
+      this.limitLine.setAttribute('y2', lyStr);
+    } else {
+      this.limitFill.style.display = 'none';
+      this.limitLine.style.display = 'none';
     }
 
     let d = '';
@@ -202,25 +297,18 @@ export class RecentContextChart {
       d += `${open ? 'L' : 'M'}${xAt(p.index).toFixed(1)} ${yAt(p.totalInputTokens).toFixed(1)}`;
       open = true;
     }
-    svg.append(
-      svgEl('path', { d, class: 'sb-chart__line', pathLength: 1, fill: 'none', stroke: 'var(--ink)', 'stroke-width': 1.5, 'stroke-linejoin': 'round' })
-    );
+    this.tracePath.setAttribute('d', d);
 
     const lastValid = [...pts].reverse().find((p) => !p.isDiscontinuity && p.totalInputTokens !== null);
     if (lastValid?.totalInputTokens != null) {
       const over = limit !== null && lastValid.totalInputTokens > limit;
-      svg.append(
-        svgEl('rect', {
-          x: xAt(lastValid.index) - 3,
-          y: yAt(lastValid.totalInputTokens) - 3,
-          width: 6,
-          height: 6,
-          fill: over ? 'var(--critical)' : 'var(--ink)',
-        })
-      );
+      this.endDot.style.display = '';
+      this.endDot.setAttribute('x', Math.min(W - 6, Math.max(0, xAt(lastValid.index) - 3)).toFixed(1));
+      this.endDot.setAttribute('y', Math.min(H - 6, Math.max(0, yAt(lastValid.totalInputTokens) - 3)).toFixed(1));
+      this.endDot.setAttribute('fill', over ? 'var(--critical)' : 'var(--ink)');
+    } else {
+      this.endDot.style.display = 'none';
     }
-
-    this.element.replaceChildren(svg);
   }
 }
 
