@@ -60,6 +60,36 @@
     "configuration": {
       "title": "Sentra",
       "properties": {
+        "sentra.contextCapacity.codex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "maximum": 10000000,
+          "description": "Manual context window capacity in tokens for Codex (e.g. 200000). Set to null to leave unconfigured (Context Pressure will be not_evaluable)."
+        },
+        "sentra.contextCapacity.claude": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "maximum": 10000000,
+          "description": "Manual context window capacity in tokens for Claude Code (e.g. 200000). Set to null to leave unconfigured (Context Pressure will be not_evaluable)."
+        },
+        "sentra.contextCapacity.antigravity": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1000,
+          "maximum": 10000000,
+          "description": "Manual context window capacity in tokens for Antigravity (e.g. 200000). Set to null to leave unconfigured (Context Pressure will be not_evaluable)."
+        },
         "sentra.contextBudget.codex": {
           "type": [
             "number",

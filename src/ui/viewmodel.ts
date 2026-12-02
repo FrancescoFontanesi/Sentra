@@ -261,13 +261,7 @@ function projectContext(
   const ctx = snap.context;
   const alertSeverity = highestAlertSeverity(alerts, ['context_pressure', 'context_growth']);
   const windowUnavailableReason =
-    ctx.contextWindowTokens === undefined
-      ? snap.provider === 'claude'
-        ? 'WINDOW N/A · NOT REPORTED BY CLAUDE CODE'
-        : snap.provider === 'antigravity'
-          ? 'WINDOW N/A · NOT REPORTED BY ANTIGRAVITY'
-          : 'WINDOW N/A · NOT OBSERVED'
-      : undefined;
+    ctx.contextWindowTokens === undefined ? 'WINDOW N/A · NOT CONFIGURED' : undefined;
 
   const budget = computeContextBudgetMetrics(ctx, budgetTokens);
 

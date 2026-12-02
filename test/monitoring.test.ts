@@ -48,6 +48,7 @@ test('PreventiveMonitor reacts via Observatory onDidUpdate without duplicates, d
     const obs = new UsageObservatory({
       workspace: 'F:\\Work\\Sentra',
       refreshIntervalMs: 0,
+      contextCapacity: { codex: 100_000 },
       nowMs: () => clockMs,
       codex: { codexHome },
       claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
@@ -196,6 +197,7 @@ test('PF-001: PreventiveMonitor clears alerts when a previously detected provide
     );
     const obs = new UsageObservatory({
       refreshIntervalMs: 0,
+      contextCapacity: { codex: 100_000 },
       nowMs: () => clockMs,
       codex: { codexHome },
       claude: { claudeConfigDir: missing, claudeJsonPath: path.join(missing, '.claude.json') },
@@ -217,6 +219,79 @@ test('PF-001: PreventiveMonitor clears alerts when a previously detected provide
     await obs.refreshAll();
     assert.deepEqual(obs.getSnapshot().detectedProviders, []);
     assert.deepEqual(mon.getProviderSnapshot('codex').alerts, []);
+
+    mon.dispose();
+    obs.dispose();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PF-004: context_pressure is not_evaluable until manual contextCapacity is set and transitions live on idle sessions', async () => {
+  const root = tmpDir('sentra-mon-pf004-');
+  const codexHome = path.join(root, '.codex');
+  const claudeConfig = path.join(root, '.claude');
+  const claudeJson = path.join(root, '.claude.json');
+  const missing = path.join(root, 'missing');
+  const clockMs = Date.parse('2026-12-01T10:00:00Z');
+
+  try {
+    writeWithMtime(
+      path.join(codexHome, 'sessions', '2026', '12', '01', 'rollout-x.jsonl'),
+      '{"timestamp":"2026-12-01T09:59:00Z","type":"session_meta","payload":{"id":"x","session_id":"x","cwd":"F:\\\\Work\\\\Sentra","context_window":100000}}\n' +
+      '{"timestamp":"2026-12-01T09:59:30Z","type":"token_usage_record","payload":{"session_id":"x","response_id":"r1","usage":{"input_tokens":90000,"output_tokens":50,"total_tokens":90050}}}\n',
+      clockMs
+    );
+    writeWithMtime(
+      path.join(claudeConfig, 'projects', 'F--Work-Sentra', 'c1.jsonl'),
+      '{"type":"user","sessionId":"c1","uuid":"u1","cwd":"F:\\\\Work\\\\Sentra","turnOrigin":"human","timestamp":"2026-12-01T09:59:00Z"}\n' +
+      '{"type":"assistant","sessionId":"c1","uuid":"a1","cwd":"F:\\\\Work\\\\Sentra","timestamp":"2026-12-01T09:59:30Z","message":{"id":"cm1","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":80000,"output_tokens":100},"content":[]}}\n',
+      clockMs
+    );
+    const obs = new UsageObservatory({
+      refreshIntervalMs: 0,
+      nowMs: () => clockMs,
+      codex: { codexHome },
+      claude: { claudeConfigDir: claudeConfig, claudeJsonPath: claudeJson },
+      antigravity: { agyDir: missing, agyCliDir: missing, configDir: missing, quota: { enabled: false } },
+    });
+    const mon = new PreventiveMonitor(obs);
+    await obs.refreshAll();
+
+    // Unconfigured default (null) -> not_evaluable on BOTH Codex (ignoring rollout context_window) and Claude.
+    const codexUnconf = mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')!;
+    assert.equal(codexUnconf.state, 'not_evaluable');
+    assert.equal(codexUnconf.coverage.reason, 'context_window_unavailable');
+    assert.ok(codexUnconf.summary.toLowerCase().includes('not configured'));
+    const claudeUnconf = mon.getProviderSnapshot('claude').alerts.find((a) => a.ruleId === 'context_pressure')!;
+    assert.equal(claudeUnconf.state, 'not_evaluable');
+
+    // Live manual configuration on idle sessions (no refreshAll / no transcript re-read) -> active!
+    obs.setContextCapacity({ codex: 100_000, claude: 100_000 });
+    const codexActive = mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')!;
+    assert.equal(codexActive.state, 'active');
+    assert.equal(codexActive.severity, 'critical'); // 90%
+    const claudeActive = mon.getProviderSnapshot('claude').alerts.find((a) => a.ruleId === 'context_pressure')!;
+    assert.equal(claudeActive.state, 'active');
+    assert.equal(claudeActive.severity, 'warning'); // 80%
+
+    // Hysteresis on value -> another value -> null: 90% critical -> 78.3% de-escalates to warning -> 60% resolves -> null not_evaluable.
+    obs.setContextCapacity({ codex: 115_000 });
+    const codexDeesc = mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')!;
+    assert.equal(codexDeesc.state, 'active');
+    assert.equal(codexDeesc.severity, 'warning');
+    obs.setContextCapacity({ codex: 150_000 });
+    assert.equal(mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'resolved');
+    obs.setContextCapacity({ codex: null, claude: null });
+    assert.equal(mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'not_evaluable');
+    assert.equal(mon.getProviderSnapshot('claude').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'not_evaluable');
+
+    // Concurrent setContextCapacity during an in-flight refresh settles coherently to the new capacity.
+    const inflight = obs.refreshProvider('codex');
+    obs.setContextCapacity({ codex: 100_000 });
+    await inflight;
+    assert.equal(obs.getProviderSnapshot('codex').context.contextWindowTokens, 100_000);
+    assert.equal(mon.getProviderSnapshot('codex').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'active');
 
     mon.dispose();
     obs.dispose();

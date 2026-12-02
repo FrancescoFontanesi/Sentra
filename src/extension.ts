@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { ProviderId } from './acquisition/types.js';
 import { runHarnessAudit } from './auditor/report.js';
 import type { AuditOptions, HarnessAuditReport } from './auditor/types.js';
 import { PreventiveMonitor, type MonitoringListener } from './monitoring/monitoring.js';
@@ -66,9 +67,19 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
   const readSubscriptionQuotaEnabled = (): boolean =>
     vscode.workspace.getConfiguration('sentra').get<boolean>('subscriptionQuota.enabled', true);
 
+  const readContextCapacity = (): Record<ProviderId, number | null> => {
+    const cfg = vscode.workspace.getConfiguration('sentra');
+    return {
+      codex: cfg.get<number | null>('contextCapacity.codex', null),
+      claude: cfg.get<number | null>('contextCapacity.claude', null),
+      antigravity: cfg.get<number | null>('contextCapacity.antigravity', null),
+    };
+  };
+
   const observatory = new UsageObservatory({
     workspace: currentWorkspacePath(),
     subscriptionQuotaEnabled: readSubscriptionQuotaEnabled(),
+    contextCapacity: readContextCapacity(),
   });
   const monitor = new PreventiveMonitor(observatory);
   const ui = new SentraUiController(context, {
@@ -122,6 +133,9 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
   const cfgListener = vscode.workspace.onDidChangeConfiguration((ev) => {
     if (ev.affectsConfiguration('sentra.subscriptionQuota.enabled')) {
       observatory.setSubscriptionQuotaEnabled(readSubscriptionQuotaEnabled());
+    }
+    if (ev.affectsConfiguration('sentra.contextCapacity')) {
+      observatory.setContextCapacity(readContextCapacity());
     }
   });
 

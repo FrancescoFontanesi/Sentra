@@ -80,7 +80,6 @@ export interface HarnessUsageSnapshot {
   timestampMs?: number;
   lastTokens?: NormalizedTokens;
   totalTokens?: NormalizedTokens;
-  modelContextWindow?: number;
   totalCostUSD?: number;
   modelUsage?: JsonObject;
 }
@@ -277,10 +276,23 @@ export interface ObservatorySnapshot {
   providers: Record<ProviderId, ProviderObservatorySnapshot>;
 }
 
+export const MIN_CONTEXT_CAPACITY = 1_000;
+export const MAX_CONTEXT_CAPACITY = 10_000_000;
+
+export function normalizeContextCapacity(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_CONTEXT_CAPACITY &&
+    value <= MAX_CONTEXT_CAPACITY
+    ? value
+    : undefined;
+}
+
 export interface MetricsOptions {
   providerAvailable?: boolean;
   claudeQuotaStaleMs?: number;
   subscriptionQuotaEnabled?: boolean;
+  contextWindowTokens?: number | null;
   lastError?: string;
 }
 
@@ -501,28 +513,22 @@ function sumClaudeCostModelUsageTokens(modelUsage?: JsonObject): number | undefi
 }
 
 function buildContextEvolution(
-  provider: ProviderId,
   state: SentraState,
   primarySession: SessionRecord | undefined,
   directSorted: ReadonlyArray<InferenceRecord>,
   turnByInfId: Map<string, string>,
-  harnessSnap: UsageSnapshotRecord | undefined
+  contextWindowTokens: number | undefined
 ): { context: ContextEvolution; hasAggregatedServerSide: boolean } {
   const series: ContextPoint[] = [];
   let cumulativeTotal: number | undefined;
   let hasAggregatedServerSide = false;
   let lastValidContextIdx = -1;
-  let observedWindow: number | undefined =
-    provider === 'codex' ? harnessSnap?.modelContextWindow : undefined;
 
   for (let i = 0; i < directSorted.length; i += 1) {
     const inf = directSorted[i]!;
     const tsMs = toEpochMs(inf.timestamp);
     if (inf.tokens.totalTokens !== undefined) {
       cumulativeTotal = (cumulativeTotal ?? 0) + inf.tokens.totalTokens;
-    }
-    if (provider === 'codex' && inf.tokens.contextWindow !== undefined) {
-      observedWindow = inf.tokens.contextWindow;
     }
 
     const iterations = inf.nativeUsage.iterations;
@@ -580,8 +586,6 @@ function buildContextEvolution(
   const currentContextTimestampMs = validPt?.timestampMs;
   const isCurrentContextFromLatestInference = series.length > 0 && lastValidContextIdx === series.length - 1;
 
-  // Never use a static context-window lookup map for Claude Code.
-  const contextWindowTokens = provider === 'codex' ? observedWindow : undefined;
   const contextOccupancyPercent =
     currentContextTokens !== undefined && contextWindowTokens !== undefined && contextWindowTokens > 0
       ? (currentContextTokens / contextWindowTokens) * 100
@@ -1184,7 +1188,6 @@ export function computeProviderMetrics(
         ...(toEpochMs(harnessSnap.timestamp) !== undefined ? { timestampMs: toEpochMs(harnessSnap.timestamp) } : {}),
         ...(harnessSnap.lastTokens ? { lastTokens: harnessSnap.lastTokens } : {}),
         ...(harnessSnap.totalTokens ? { totalTokens: harnessSnap.totalTokens } : {}),
-        ...(harnessSnap.modelContextWindow !== undefined ? { modelContextWindow: harnessSnap.modelContextWindow } : {}),
         ...(harnessSnap.totalCostUSD !== undefined ? { totalCostUSD: harnessSnap.totalCostUSD } : {}),
         ...(harnessSnap.modelUsage ? { modelUsage: harnessSnap.modelUsage } : {}),
       }
@@ -1192,7 +1195,7 @@ export function computeProviderMetrics(
 
   const { turns, turnByInfId, countByTurnId } = resolveTurnAssignments(primarySession, directSorted, state);
   const { context, hasAggregatedServerSide } = buildContextEvolution(
-    provider, state, primarySession, directSorted, turnByInfId, harnessSnap
+    state, primarySession, directSorted, turnByInfId, normalizeContextCapacity(opts.contextWindowTokens)
   );
 
   // Agentic metrics (no efficiency/productivity classifications).
@@ -1300,7 +1303,7 @@ export function computeProviderMetrics(
   if (inferencesWithConflicts > 0) notes.push('conflicting_duplicate_inferences');
   if (hasSnapshotDiscrepancy) notes.push('snapshot_inference_discrepancy');
   if (hasAggregatedServerSide) notes.push('server_side_multi_iteration');
-  if ((provider === 'claude' || provider === 'antigravity') && total.length > 0) notes.push('context_window_unavailable');
+  if (context.contextWindowTokens === undefined && total.length > 0) notes.push('context_window_unavailable');
   if (selection.roleUnverified) notes.push('subagent_role_unverified');
   if (provider === 'codex' && selection.sessionId) notes.push('no_runtime_process_evidence');
 

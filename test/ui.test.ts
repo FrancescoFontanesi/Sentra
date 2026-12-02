@@ -199,12 +199,6 @@ test('parseWebviewMessage enforces strict allowlist and rejects malformed/untrus
   assert.equal(stepContextBudget(null, 399_700, 1), 416_000);
   assert.equal(stepContextBudget(null, null, 1), 32_000);
   assert.equal(stepContextBudget(9_984_000, null, 1), 9_984_000);
-  // Cap = the provider's context window: off-grid top is reachable, never exceeded, and steps back onto the grid
-  assert.equal(stepContextBudget(256_000, null, 1, 258_400), 258_400);
-  assert.equal(stepContextBudget(258_400, null, 1, 258_400), 258_400);
-  assert.equal(stepContextBudget(258_400, null, -1, 258_400), 256_000);
-  assert.equal(stepContextBudget(null, 399_700, 1, 272_000), 272_000);
-  assert.equal(stepContextBudget(64_000, null, 1, null), 96_000);
   assert.deepEqual(parseWebviewMessage({ type: 'setContextBudget', tokens: 288_000 }), { type: 'setContextBudget', tokens: 288_000 });
   assert.equal(parseWebviewMessage({ type: 'setContextBudget', tokens: 999 }), undefined);
   assert.equal(parseWebviewMessage({ type: 'setContextBudget', tokens: 1.5e3 + 0.5 }), undefined);
@@ -365,7 +359,7 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
   assert.ok(dash.context && dash.identity);
   assert.equal(dash.context.windowTokens, null);
   assert.equal(dash.context.occupancyPercent, null);
-  assert.ok(dash.context.windowUnavailableReason?.includes('CLAUDE'));
+  assert.equal(dash.context.windowUnavailableReason, 'WINDOW N/A · NOT CONFIGURED');
 
   // Ambiguous selection & runtime_idle surfaced explicitly on Dashboard
   assert.equal(dash.identity.ambiguous, true);
@@ -851,7 +845,7 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
   const monSnap = makeMonSnapshot([], [], nowMs);
   const obsListeners = new Set<() => void>();
   const budgets: Record<'codex' | 'claude' | 'antigravity', number | null> = { codex: 200_000, claude: 80_000, antigravity: null };
-  const promptCaps: Array<number | null> = [];
+  const promptProviders: string[] = [];
   const sbMessages: HostToWebviewMessage[] = [];
 
   const core = new SentraUiCore({
@@ -874,8 +868,8 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
     statusBar: { apply: () => {} },
     getWorkspacePath: () => 'f:\\Sentra',
     getContextBudgetTokens: (p) => budgets[p],
-    promptContextBudget: (p, maxTokens) => {
-      promptCaps.push(maxTokens);
+    promptContextBudget: (p) => {
+      promptProviders.push(p);
       budgets[p] = 100_000;
       core.onConfigChanged();
     },
@@ -909,12 +903,10 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
     assert.equal(m2.payload.context.budget.theoreticalInputReductionPercent, 44.4);
   }
 
-  // The typed prompt receives the Codex context window (400K) as its maximum
-  assert.deepEqual(promptCaps, [400_000]);
-
-  // A value above the context window is capped by the host, whoever sent it
+  // PF-004 (OQ1): Context Budget is completely independent of contextWindowTokens (never capped by 400K window)
+  assert.deepEqual(promptProviders, ['codex']);
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 640_000 }, 'sidebar');
-  assert.equal(budgets.codex, 400_000);
+  assert.equal(budgets.codex, 640_000);
 
   // Wheel step from the sidebar writes the exact value for the selected provider only
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 128_000 }, 'sidebar');
@@ -1155,11 +1147,11 @@ test('setContextBudget pins writes to explicit provider and rejects malformed pr
     },
   });
 
-  // Switch active provider to claude, then deliver a delayed debounced wheel save pinned to codex (> codex cap 200k).
+  // Switch active provider to claude, then deliver a delayed debounced wheel save pinned to codex (uncapped by codex's 200k capacity per PF-004 OQ1).
   await core.handleRawMessage({ type: 'selectProvider', provider: 'claude' }, 'sidebar');
   assert.equal(core.getSelectedProvider(), 'claude');
   await core.handleRawMessage({ type: 'setContextBudget', tokens: 300_000, provider: 'codex' }, 'sidebar');
-  assert.deepEqual(written, [{ provider: 'codex', tokens: 200_000 }]);
+  assert.deepEqual(written, [{ provider: 'codex', tokens: 300_000 }]);
   core.dispose();
 });
 

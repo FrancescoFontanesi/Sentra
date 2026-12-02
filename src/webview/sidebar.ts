@@ -480,7 +480,7 @@ export class SidebarView {
     const vm = this.lastVm;
     if (!vm || !vm.selectedProvider || !vm.context) return;
     const targetProvider = vm.selectedProvider;
-    const next = stepContextBudget(this.currentLimit(vm), vm.context.currentTokens, dir, vm.context.windowTokens);
+    const next = stepContextBudget(this.currentLimit(vm), vm.context.currentTokens, dir);
     this.pendingLimit = next;
     this.pendingProvider = targetProvider;
     window.clearTimeout(this.pendingTimer);

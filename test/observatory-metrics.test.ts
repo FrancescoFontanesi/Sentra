@@ -8,6 +8,7 @@ import { parseClaudeTranscriptRecord } from '../src/providers/claude/parser.js';
 import {
   computeProviderMetrics,
   DEFAULT_CLAUDE_QUOTA_STALE_MS,
+  normalizeContextCapacity,
   updateTimeDependentMetrics,
 } from '../src/observatory/metrics.js';
 
@@ -167,8 +168,27 @@ test('Codex metrics separate direct/subagent/total without double counting, veri
   assert.equal(snap.context.currentContextTokens, 4_000);
   assert.equal(snap.context.currentContextTimestampMs, Date.parse('2026-11-24T10:02:00Z'));
   assert.equal(snap.context.isCurrentContextFromLatestInference, true);
-  assert.equal(snap.context.contextWindowTokens, 200_000);
-  assert.equal(snap.context.contextOccupancyPercent, 2);
+  // PF-004: Codex rollout context_window/model_context_window MUST NOT be auto-detected when unconfigured.
+  assert.equal(snap.context.contextWindowTokens, undefined);
+  assert.equal(snap.context.contextOccupancyPercent, undefined);
+  assert.ok(snap.coverage.notes.includes('context_window_unavailable'));
+
+  // With manual contextWindowTokens configured, occupancy is derived exclusively from it.
+  const snapManual = computeProviderMetrics('codex', state, sel('codex', 'p1', 'runtime_workspace'), baseMs + 3 * 60_000, {
+    contextWindowTokens: 200_000,
+  });
+  assert.equal(snapManual.context.contextWindowTokens, 200_000);
+  assert.equal(snapManual.context.contextOccupancyPercent, 2);
+  assert.equal(snapManual.coverage.notes.includes('context_window_unavailable'), false);
+
+  // Strict integer validation [1_000..10_000_000] | null.
+  assert.equal(normalizeContextCapacity(1_000), 1_000);
+  assert.equal(normalizeContextCapacity(10_000_000), 10_000_000);
+  assert.equal(normalizeContextCapacity(999), undefined);
+  assert.equal(normalizeContextCapacity(10_000_001), undefined);
+  assert.equal(normalizeContextCapacity(200_000.5), undefined);
+  assert.equal(normalizeContextCapacity(Number.NaN), undefined);
+  assert.equal(normalizeContextCapacity(null), undefined);
   assert.equal(snap.context.compactions.length, 1);
   assert.equal(snap.context.compactions[0]?.afterInferenceIndex, 0);
   assert.equal(snap.context.compactions[0]?.windowNumber, 2);

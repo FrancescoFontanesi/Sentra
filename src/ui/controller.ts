@@ -60,14 +60,13 @@ export class SentraUiController implements vscode.Disposable {
       return typeof v === 'number' && Number.isFinite(v) && v >= 1000 ? Math.round(v) : null;
     };
 
-    const promptBudget = async (provider: UiProviderId, maxTokens: number | null): Promise<void> => {
+    const promptBudget = async (provider: UiProviderId): Promise<void> => {
       const label = PROVIDER_LABELS[provider];
       const current = readBudget(provider);
       const raw = await vscode.window.showInputBox({
         title: `Sentra — Context Budget (${label})`,
         prompt:
-          'Set a personal per-inference context token ceiling (e.g. 120k, 150000). Leave empty or enter off to disable.' +
-          (maxTokens !== null ? ` Maximum: the ${label} context window, ${maxTokens.toLocaleString('en-US')} tokens.` : ''),
+          'Set a personal per-inference context token ceiling (e.g. 120k, 150000). Leave empty or enter off to disable.',
         placeHolder: '120k',
         value: current !== null ? `${Math.round(current / 1000)}k` : '',
         validateInput: (val) => {
@@ -78,9 +77,7 @@ export class SentraUiController implements vscode.Disposable {
           const mult = m[2] === 'm' ? 1_000_000 : m[2] === 'k' ? 1_000 : 1;
           const n = Math.round(Number(m[1]) * mult);
           if (!Number.isFinite(n) || n < 1000) return 'Budget must be at least 1,000 tokens.';
-          if (maxTokens !== null && n > maxTokens) {
-            return `Budget cannot exceed the ${label} context window (${maxTokens.toLocaleString('en-US')} tokens).`;
-          }
+          if (n > 10_000_000) return 'Budget cannot exceed 10,000,000 tokens.';
           return undefined;
         },
       });

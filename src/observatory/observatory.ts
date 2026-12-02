@@ -21,6 +21,7 @@ import {
   computeProviderMetrics,
   createInitialProviderSnapshot,
   DEFAULT_CLAUDE_QUOTA_STALE_MS,
+  normalizeContextCapacity,
   snapshotChangeSignature,
   updateTimeDependentMetrics,
   type ObservatorySnapshot,
@@ -46,6 +47,7 @@ export interface UsageObservatoryOptions {
   refreshIntervalMs?: number;
   claudeQuotaStaleMs?: number;
   subscriptionQuotaEnabled?: boolean;
+  contextCapacity?: Partial<Record<ProviderId, number | null>>;
   nowMs?: () => number;
   codex?: CodexDiscoveryOptions;
   claude?: ClaudeDiscoveryOptions & { checkPidLiveness?: boolean };
@@ -123,6 +125,7 @@ export class UsageObservatory {
   private readonly agyQuotaPoller: AntigravityQuotaPoller;
   private lastIngestedAgyQuotaAtMs = -Infinity;
   private subscriptionQuotaEnabled: boolean;
+  private readonly contextCapacity: Record<ProviderId, number | undefined>;
 
   private workspace?: string;
   private workspaceVersion = 0;
@@ -146,6 +149,11 @@ export class UsageObservatory {
       antigravity: options.monitors?.antigravity !== undefined,
     };
     this.subscriptionQuotaEnabled = options.subscriptionQuotaEnabled ?? true;
+    this.contextCapacity = {
+      codex: normalizeContextCapacity(options.contextCapacity?.codex),
+      claude: normalizeContextCapacity(options.contextCapacity?.claude),
+      antigravity: normalizeContextCapacity(options.contextCapacity?.antigravity),
+    };
     this.agyQuotaPoller = new AntigravityQuotaPoller({
       ...this.agyOpts.quota,
       enabled: (this.agyOpts.quota?.enabled ?? true) && this.subscriptionQuotaEnabled,
@@ -249,6 +257,42 @@ export class UsageObservatory {
     this.subscriptionQuotaEnabled = enabled;
     this.agyQuotaPoller.setEnabled((this.agyOpts.quota?.enabled ?? true) && enabled);
     if (this.started) void this.refreshAll();
+  }
+
+  /** Updates manual context window capacity live without restart or transcript re-reads. */
+  setContextCapacity(next: Partial<Record<ProviderId, number | null>>): void {
+    if (this.disposed) return;
+    for (const provider of ALL_PROVIDERS) {
+      if (!Object.prototype.hasOwnProperty.call(next, provider)) continue;
+      const cap = normalizeContextCapacity(next[provider]);
+      if (cap === this.contextCapacity[provider]) continue;
+      this.contextCapacity[provider] = cap;
+      const pending = this.inFlight[provider];
+      if (pending) {
+        void pending.finally(() => {
+          if (!this.disposed && this.snapshots[provider].context.contextWindowTokens !== this.contextCapacity[provider]) {
+            this.republishContextCapacity(provider);
+          }
+        });
+      } else {
+        this.republishContextCapacity(provider);
+      }
+    }
+  }
+
+  private republishContextCapacity(provider: ProviderId): void {
+    const prev = this.snapshots[provider];
+    if (!this.detectedState[provider] || prev.identity.status === 'initializing') return;
+    const now = this.nowMs();
+    const sel = this.lastSelections[provider] ?? this.emptySelection(provider);
+    const recomputed = computeProviderMetrics(provider, this.monitors[provider].currentState, sel, now, {
+      providerAvailable: true,
+      claudeQuotaStaleMs: this.claudeQuotaStaleMs,
+      subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+      contextWindowTokens: this.contextCapacity[provider],
+      ...(prev.identity.status === 'error' && prev.identity.lastError ? { lastError: prev.identity.lastError } : {}),
+    });
+    this.publishIfChanged(provider, recomputed, now);
   }
 
   async refreshAll(): Promise<ObservatorySnapshot> {
@@ -355,6 +399,7 @@ export class UsageObservatory {
         providerAvailable: false,
         claudeQuotaStaleMs: this.claudeQuotaStaleMs,
         subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+        contextWindowTokens: this.contextCapacity[provider],
       }
     );
     this.publishIfChanged(provider, unavailSnap, nowMs);
@@ -399,6 +444,7 @@ export class UsageObservatory {
             providerAvailable: true,
             claudeQuotaStaleMs: this.claudeQuotaStaleMs,
             subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+            contextWindowTokens: this.contextCapacity[provider],
             lastError: 'Provider directory temporarily inaccessible.',
           });
           this.publishIfChanged(provider, errSnap, now);
@@ -434,6 +480,7 @@ export class UsageObservatory {
           providerAvailable: this.detectedState[provider],
           claudeQuotaStaleMs: this.claudeQuotaStaleMs,
           subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+          contextWindowTokens: this.contextCapacity[provider],
           lastError: sanitizeErrorMessage(err),
         });
         this.publishIfChanged(provider, errSnap, now);
@@ -464,6 +511,7 @@ export class UsageObservatory {
               providerAvailable: true,
               claudeQuotaStaleMs: this.claudeQuotaStaleMs,
               subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+              contextWindowTokens: this.contextCapacity.antigravity,
             });
             this.publishIfChanged('antigravity', qSnap, qNow);
           }
@@ -477,6 +525,7 @@ export class UsageObservatory {
         prev.identity.status !== 'error' &&
         !res.switched &&
         res.filesRead === 0 &&
+        prev.context.contextWindowTokens === this.contextCapacity[provider] &&
         sameSelectionMeta(prevSel, res.selection) &&
         (providerAvailable ? prev.identity.status !== 'unavailable' : prev.identity.status === 'unavailable');
 
@@ -490,6 +539,7 @@ export class UsageObservatory {
             providerAvailable,
             claudeQuotaStaleMs: this.claudeQuotaStaleMs,
             subscriptionQuotaEnabled: this.subscriptionQuotaEnabled,
+            contextWindowTokens: this.contextCapacity[provider],
           });
 
       this.lastSelections[provider] = res.selection;

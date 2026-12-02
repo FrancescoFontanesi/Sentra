@@ -45,7 +45,6 @@ export interface ReconcileSummary {
 
 interface BatchScratch {
   latestTurnModel: Map<string, string>;
-  latestContextWindow: Map<string, number>;
   posCounter: Map<string, number>;
   quotaIndex: Map<string, QuotaSnapshotRecord[]>;
   latestFingerprints: Map<string, string>;
@@ -53,7 +52,7 @@ interface BatchScratch {
 
 const TOKEN_NUM_FIELDS = [
   'totalInputTokens', 'uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens',
-  'outputTokens', 'reasoningTokens', 'totalTokens', 'contextWindow',
+  'outputTokens', 'reasoningTokens', 'totalTokens',
 ] as const;
 
 const RATE_LIMIT_WINDOW_KEYS = [
@@ -464,8 +463,6 @@ function reconcileLifecycle(
         session.agentType = role;
         if (parentThread) session.isSubagent = true;
       }
-      const cw = asNum(p.context_window);
-      if (cw !== undefined) scratch.latestContextWindow.set(session.id, cw);
     } else if (obs.eventType === 'turn_context' && session) {
       const model = asStr(p.model);
       if (model) {
@@ -481,8 +478,6 @@ function reconcileLifecycle(
       }
     } else if (p.kind === 'turn_lifecycle' && session) {
       const ev = asStr(p.event);
-      const cw = asNum(p.model_context_window);
-      if (cw !== undefined) scratch.latestContextWindow.set(session.id, cw);
       if (obs.nativeIds.turnId) {
         const t = ensureTurn(state, 'codex', session.id, obs.nativeIds.turnId, obs.source.logicalKey);
         if (ev === 'task_started') { t.startedAt = earlierTs(t.startedAt, obs.timestamp); t.status ??= 'started'; }
@@ -564,13 +559,12 @@ function reconcileInference(
   session?: SessionRecord
 ): void {
   const p = obs.payload;
-  const cw = session ? scratch.latestContextWindow.get(session.id) : undefined;
   const tokens =
     obs.provider === 'codex'
-      ? normalizeCodexUsage(p.usage, cw)
+      ? normalizeCodexUsage(p.usage)
       : obs.provider === 'antigravity'
         ? normalizeAntigravityUsage(p.usage)
-        : normalizeClaudeUsage(p.usage, cw);
+        : normalizeClaudeUsage(p.usage);
 
   if (obs.provider === 'claude') {
     if (asStr(p.actualModel) === '<synthetic>' || (p.isApiErrorMessage === true && !hasPositiveConsumption(tokens))) {
@@ -685,10 +679,8 @@ function reconcileSnapshot(
 ): void {
   const p = obs.payload;
   if (obs.provider === 'codex' && obs.eventType === 'event_msg/token_count') {
-    const cw = asNum(p.model_context_window);
-    if (cw !== undefined && session) scratch.latestContextWindow.set(session.id, cw);
-    const lastTokens = normalizeCodexUsage(p.last_token_usage, cw);
-    const totalTokens = normalizeCodexUsage(p.total_token_usage, cw);
+    const lastTokens = normalizeCodexUsage(p.last_token_usage);
+    const totalTokens = normalizeCodexUsage(p.total_token_usage);
     if (lastTokens || totalTokens) {
       const snapId = `codex:snap:${session?.id ?? obs.source.logicalKey}`;
       const prev = state.usageSnapshots[snapId];
@@ -696,7 +688,6 @@ function reconcileSnapshot(
         state.usageSnapshots[snapId] = {
           id: snapId, provider: 'codex', sessionId: session?.id, kind: 'codex_token_count',
           timestamp: obs.timestamp, ...(lastTokens ? { lastTokens } : {}), ...(totalTokens ? { totalTokens } : {}),
-          ...(cw !== undefined ? { modelContextWindow: cw } : {}),
           nativeUsage: extractRawUsage(p.total_token_usage ?? p.last_token_usage),
           sourceKey: obs.source.logicalKey, position: obs.position,
         };
@@ -792,25 +783,14 @@ export function reconcileObservations(
 
   const scratch: BatchScratch = {
     latestTurnModel: new Map(),
-    latestContextWindow: new Map(),
     posCounter: new Map(),
     quotaIndex: new Map(),
     latestFingerprints: new Map(),
   };
 
-  // Seed incremental model & contextWindow from existing state so appended Codex inferences keep context across batches.
+  // Seed incremental model from existing state so appended Codex inferences keep model across batches.
   for (const s of Object.values(state.sessions)) {
     if (s.primaryModel) scratch.latestTurnModel.set(s.id, s.primaryModel);
-  }
-  for (const snap of Object.values(state.usageSnapshots)) {
-    if (snap.sessionId && snap.modelContextWindow !== undefined) {
-      scratch.latestContextWindow.set(snap.sessionId, snap.modelContextWindow);
-    }
-  }
-  for (const inf of Object.values(state.inferences)) {
-    if (inf.ownerSessionId && inf.tokens.contextWindow !== undefined && !scratch.latestContextWindow.has(inf.ownerSessionId)) {
-      scratch.latestContextWindow.set(inf.ownerSessionId, inf.tokens.contextWindow);
-    }
   }
 
   for (const q of state.quotaSnapshots) {

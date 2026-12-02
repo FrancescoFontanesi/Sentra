@@ -216,7 +216,6 @@ test('Antigravity Protobuf decoder and token normalization handle malformed inpu
   assert.equal(norm.outputTokens, 500);
   assert.equal(norm.reasoningTokens, 200);
   assert.equal(norm.totalTokens, 20500);
-  assert.equal(norm.contextWindow, undefined);
 });
 
 test('Antigravity session monitor: P1 late SQLite enrichment without duplication, P3 row updates, P4 subagents, P5 CHECKPOINT compaction', async () => {
@@ -419,12 +418,21 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
     assert.equal(qAlert?.state, 'active');
     assert.equal(qAlert?.severity, 'warning');
 
+    // PF-004: Manual contextCapacity enables context_pressure live on Antigravity too, and null restores not_evaluable.
+    obs.setContextCapacity({ antigravity: 180_000 });
+    assert.equal(obs.getProviderSnapshot('antigravity').context.contextWindowTokens, 180_000);
+    assert.equal(mon.getProviderSnapshot('antigravity').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'active');
+    assert.equal(mon.getProviderSnapshot('antigravity').alerts.find((a) => a.ruleId === 'context_pressure')?.severity, 'warning');
+    obs.setContextCapacity({ antigravity: null });
+    assert.equal(obs.getProviderSnapshot('antigravity').context.contextWindowTokens, undefined);
+    assert.equal(mon.getProviderSnapshot('antigravity').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'not_evaluable');
+
     // ViewModel & Context Budget (uncapped) + 3-provider StatusBar + Protocol
     const sbVm = buildSidebarViewModel(snap, monSnap, 'antigravity', 100_000);
     assert.ok(sbVm.context && sbVm.subscription);
     assert.equal(sbVm.context.budget.enabled, true);
     assert.equal(sbVm.context.budget.currentExcessTokens, 50_000);
-    assert.equal(sbVm.context.windowUnavailableReason, 'WINDOW N/A · NOT REPORTED BY ANTIGRAVITY');
+    assert.equal(sbVm.context.windowUnavailableReason, 'WINDOW N/A · NOT CONFIGURED');
     assert.ok(sbVm.subscription.windows.some((w) => w.label.includes('Gemini Models') && w.label.includes('5H')));
     assert.ok(sbVm.subscription.windows.some((w) => w.label.includes('Claude and GPT models')));
 

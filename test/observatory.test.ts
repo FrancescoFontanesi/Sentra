@@ -81,7 +81,7 @@ test('UsageObservatory tracks incremental Codex & Claude sessions, preserves mod
     assert.equal(snap1.providers.claude.usage.direct.totalTokens, 2100);
     assert.ok(notifications >= 1);
 
-    // Incremental Codex append WITHOUT a new turn_context/token_count must retain model & contextWindow!
+    // Incremental Codex append WITHOUT a new turn_context/token_count retains model; contextWindow stays undefined until manually configured (PF-004).
     clockMs += 5_000;
     fs.appendFileSync(
       codexFileA,
@@ -91,7 +91,7 @@ test('UsageObservatory tracks incremental Codex & Claude sessions, preserves mod
     const snap2 = await handle.refresh();
     assert.equal(snap2.providers.codex.usage.direct.totalTokens, 3300);
     assert.equal(snap2.providers.codex.usage.byModel['gpt-5.4']?.totalTokens, 3300);
-    assert.equal(snap2.providers.codex.context.contextWindowTokens, 200_000);
+    assert.equal(snap2.providers.codex.context.contextWindowTokens, undefined);
     assert.equal(snap2.providers.codex.context.currentContextTokens, 2000);
 
     // Idle refresh with no new observations & no burn-rate change -> reuses references, ZERO redundant notifications!
@@ -103,6 +103,18 @@ test('UsageObservatory tracks incremental Codex & Claude sessions, preserves mod
     assert.equal(notifications, prevNotif);
     assert.equal(snapIdle.providers.codex.usage, prevCodexUsage);
     assert.equal(snapIdle.providers.codex.context, prevCodexCtx);
+
+    // PF-004: Live contextCapacity update on idle sessions recomputes immediately without transcript re-reads or restart.
+    obs.setContextCapacity({ codex: 200_000, claude: 100_000 });
+    assert.equal(notifications, prevNotif + 2);
+    assert.equal(handle.getProviderSnapshot('codex').context.contextWindowTokens, 200_000);
+    assert.equal(handle.getProviderSnapshot('codex').context.contextOccupancyPercent, 1);
+    assert.equal(handle.getProviderSnapshot('claude').context.contextWindowTokens, 100_000);
+    assert.equal(handle.getProviderSnapshot('claude').context.contextOccupancyPercent, 2);
+    // Clearing capacity returns to undefined immediately.
+    obs.setContextCapacity({ codex: null });
+    assert.equal(handle.getProviderSnapshot('codex').context.contextWindowTokens, undefined);
+    assert.equal(handle.getProviderSnapshot('codex').context.contextOccupancyPercent, undefined);
 
     // Advance clock 10 minutes with zero new log lines -> burn rate decays to 0 and DOES notify!
     clockMs += 10 * 60_000;

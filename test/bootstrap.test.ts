@@ -73,6 +73,14 @@ test('declared commands and sidebar view match ADR-001 through ADR-007', () => {
   const views = manifest.contributes?.views?.sentra ?? [];
   assert.equal(views.some((v) => v.id === 'sentra.sidebarView' && v.type === 'webview'), true);
   const configProps = manifest.contributes?.configuration?.properties ?? {};
+  for (const p of ['codex', 'claude', 'antigravity'] as const) {
+    const cap = configProps[`sentra.contextCapacity.${p}`] as Record<string, unknown> | undefined;
+    assert.ok(cap, `sentra.contextCapacity.${p} must be registered in package.json`);
+    assert.deepEqual(cap.type, ['integer', 'null']);
+    assert.equal(cap.default, null);
+    assert.equal(cap.minimum, 1000);
+    assert.equal(cap.maximum, 10_000_000);
+  }
   assert.ok(configProps['sentra.contextBudget.codex'], 'sentra.contextBudget.codex must be registered in package.json');
   assert.ok(configProps['sentra.contextBudget.claude'], 'sentra.contextBudget.claude must be registered in package.json');
   assert.equal(

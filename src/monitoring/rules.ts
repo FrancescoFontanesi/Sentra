@@ -230,7 +230,7 @@ export function evaluateContextPressure(
       nowMs,
       'unavailable',
       'context_window_unavailable',
-      'Context window capacity is not observed for this session.'
+      'Context window capacity is not configured for this provider.'
     );
   }
   if (ctx.currentContextTokens === undefined || !ctx.isCurrentContextFromLatestInference || ctx.contextOccupancyPercent === undefined) {

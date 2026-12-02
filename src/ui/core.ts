@@ -7,7 +7,6 @@ import type { MonitoringListener } from '../monitoring/monitoring.js';
 import type { MonitoringSnapshot } from '../monitoring/rules.js';
 import type { ObservatoryHandle } from '../observatory/observatory.js';
 import {
-  MIN_CONTEXT_BUDGET,
   parseWebviewMessage,
   type AuditUiState,
   type DashboardViewId,
@@ -48,8 +47,7 @@ export interface UiCoreDeps {
   statusBar: StatusBarSink;
   getWorkspacePath: () => string | undefined;
   getContextBudgetTokens?: (provider: UiProviderId) => number | null;
-  /** `maxTokens`: the provider's context window when observed, the highest limit that can be set. */
-  promptContextBudget?: (provider: UiProviderId, maxTokens: number | null) => Promise<void> | void;
+  promptContextBudget?: (provider: UiProviderId) => Promise<void> | void;
   setContextBudget?: (provider: UiProviderId, tokens: number) => Promise<void> | void;
   nowMs?: () => number;
 }
@@ -300,16 +298,14 @@ export class SentraUiCore {
       }
       case 'promptContextBudget': {
         if (this.selectedProvider !== null) {
-          await this.deps.promptContextBudget?.(this.selectedProvider, this.contextWindowCap(this.selectedProvider));
+          await this.deps.promptContextBudget?.(this.selectedProvider);
         }
         break;
       }
       case 'setContextBudget': {
-        // The webview already caps the wheel; the host enforces it again and targets the explicit provider if sent.
         const target = msg.provider ?? this.selectedProvider;
         if (!target || !this.getDetectedProviders().includes(target)) break;
-        const cap = this.contextWindowCap(target);
-        await this.deps.setContextBudget?.(target, cap !== null ? Math.min(msg.tokens, cap) : msg.tokens);
+        await this.deps.setContextBudget?.(target, msg.tokens);
         break;
       }
       case 'runAudit': {
@@ -398,12 +394,5 @@ export class SentraUiCore {
     this.sidebarSink = undefined;
     this.dashboardSink = undefined;
     this.lastAuditReport = undefined;
-  }
-
-  /** The target provider's observed context window (Codex), or null when unknown. */
-  private contextWindowCap(provider: UiProviderId | null = this.selectedProvider): number | null {
-    if (!provider) return null;
-    const w = this.deps.observatory.getSnapshot().providers[provider].context.contextWindowTokens;
-    return typeof w === 'number' && w >= MIN_CONTEXT_BUDGET ? Math.round(w) : null;
   }
 }

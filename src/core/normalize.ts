@@ -8,10 +8,7 @@ import type { MetricProvenance, NormalizedTokens } from './model.js';
  * When `cache_write_input_tokens > 0`, its overlap semantics with `input_tokens` are not
  * assumed from `input + output === total`; `uncachedInputTokens` is left undefined (`partial`).
  */
-export function normalizeCodexUsage(
-  rawUsage: unknown,
-  contextWindow?: number
-): NormalizedTokens | undefined {
+export function normalizeCodexUsage(rawUsage: unknown): NormalizedTokens | undefined {
   const u = asObj(rawUsage);
   if (!u) return undefined;
 
@@ -59,7 +56,6 @@ export function normalizeCodexUsage(
     ...(output !== undefined ? { outputTokens: output } : {}),
     ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
     ...(total !== undefined ? { totalTokens: total } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
     provenance,
   };
 }
@@ -71,10 +67,7 @@ export function normalizeCodexUsage(
  * - `output_tokens_details.thinking_tokens` (verified <= `output_tokens` on real logs)
  *   is preserved as `reasoningTokens` without adding it again to `outputTokens`.
  */
-export function normalizeClaudeUsage(
-  rawUsage: unknown,
-  contextWindow?: number
-): NormalizedTokens | undefined {
+export function normalizeClaudeUsage(rawUsage: unknown): NormalizedTokens | undefined {
   const u = asObj(rawUsage);
   if (!u) return undefined;
 
@@ -130,7 +123,6 @@ export function normalizeClaudeUsage(
     ...(output !== undefined ? { outputTokens: output } : {}),
     ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
     ...(total !== undefined ? { totalTokens: total } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(cacheCreationBreakdown ? { cacheCreationBreakdown } : {}),
     provenance,
   };
@@ -142,7 +134,6 @@ export function normalizeClaudeUsage(
  * - `cache_write_tokens` is preserved ONLY when observed (never coerced to 0 when absent; P2).
  * - `output_tokens` already includes `reasoning_tokens` (`f9 + f10 === f3` verified locally);
  *   `reasoning_tokens` is accepted only when `<= output_tokens` and never added again.
- * - `contextWindow` is intentionally omitted (OQ1).
  */
 export function normalizeAntigravityUsage(rawUsage: unknown): NormalizedTokens | undefined {
   const u = asObj(rawUsage);

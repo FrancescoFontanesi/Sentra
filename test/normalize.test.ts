@@ -7,17 +7,14 @@ import {
 } from '../src/core/normalize.js';
 
 test('normalizeCodexUsage partitions uncached/cacheRead cleanly and does not double-count reasoning', () => {
-  const n = normalizeCodexUsage(
-    {
-      input_tokens: 1200,
-      cached_input_tokens: 400,
-      cache_write_input_tokens: 0,
-      output_tokens: 340,
-      reasoning_output_tokens: 80,
-      total_tokens: 1540,
-    },
-    272000
-  );
+  const n = normalizeCodexUsage({
+    input_tokens: 1200,
+    cached_input_tokens: 400,
+    cache_write_input_tokens: 0,
+    output_tokens: 340,
+    reasoning_output_tokens: 80,
+    total_tokens: 1540,
+  });
   assert.deepEqual(n, {
     totalInputTokens: 1200,
     uncachedInputTokens: 800,
@@ -26,7 +23,6 @@ test('normalizeCodexUsage partitions uncached/cacheRead cleanly and does not dou
     outputTokens: 340,
     reasoningTokens: 80,
     totalTokens: 1540,
-    contextWindow: 272000,
     provenance: 'derived',
   });
   // Partition invariant: uncached + cacheRead + cacheWrite === totalInput.

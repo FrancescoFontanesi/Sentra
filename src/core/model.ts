@@ -15,7 +15,6 @@ export interface NormalizedTokens {
   outputTokens?: number;
   reasoningTokens?: number;
   totalTokens?: number;
-  contextWindow?: number;
   cacheCreationBreakdown?: { ephemeral5m?: number; ephemeral1h?: number };
   provenance: MetricProvenance;
 }
@@ -83,7 +82,6 @@ export interface UsageSnapshotRecord {
   timestamp?: string | number;
   lastTokens?: NormalizedTokens;
   totalTokens?: NormalizedTokens;
-  modelContextWindow?: number;
   totalCostUSD?: number;
   modelUsage?: JsonObject;
   nativeUsage: JsonObject;
