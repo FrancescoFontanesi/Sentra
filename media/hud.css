@@ -141,6 +141,75 @@ body {
 .sb-banner:empty {
   display: none;
 }
+/* Compact tracked session identity (two typographic rows, no card/box) */
+.sb-ident {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sb-ident__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.sb-ident__ws-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sb-ident__ws {
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-ident__ws.is-muted {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+.sb-ident__badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+.sb-ident .mark {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+.sb-ident__model,
+.sb-ident__sess {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sb-ident__model {
+  color: var(--ink-muted);
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sb-ident__sess {
+  color: var(--ink);
+  flex: none;
+  letter-spacing: 0.04em;
+}
+.shell--sidebar:not([data-fit='0']) .sb-ident {
+  gap: 0;
+}
 [hidden] {
   display: none !important;
 }

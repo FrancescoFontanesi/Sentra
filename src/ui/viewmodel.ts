@@ -994,6 +994,7 @@ export function sidebarViewModelSignature(vm: SidebarViewModel): string {
       ? [
           vm.identity.status,
           vm.identity.sessionId,
+          vm.identity.nativeSessionId,
           vm.identity.currentModel,
           vm.identity.ambiguous,
           vm.identity.candidateCount,

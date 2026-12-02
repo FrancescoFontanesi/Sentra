@@ -1,9 +1,20 @@
 // Operational sidebar (ADR-007 §5): four sections that answer "when should I intervene?".
 // The DOM is mounted once and updated in place; the Context chart takes whatever height is left.
 
-import { stepContextBudget, type AlertItemVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
+import { stepContextBudget, type AlertItemVM, type IdentityVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
 import { RecentContextChart } from './charts.js';
-import { createButton, createRule, el, fmtClock, fmtTokens, NihilTickMeterWidget, ProviderSelectorWidget } from './components.js';
+import {
+  createButton,
+  createMark,
+  createRule,
+  el,
+  fmtClock,
+  fmtTokens,
+  NihilTickMeterWidget,
+  ProviderSelectorWidget,
+  shortId,
+  workspaceLabel,
+} from './components.js';
 import { animateCounter, reducedMotion, triggerPulseClass } from './motion.js';
 
 // Plain-language consequence for each preventive rule; thresholds and evidence stay in the dashboard.
@@ -57,6 +68,15 @@ function kv(label: string): { row: HTMLDivElement; value: HTMLSpanElement } {
 
 export class SidebarView {
   private readonly dial: ProviderSelectorWidget;
+  private readonly identEl: HTMLDivElement;
+  private readonly identWsGroup: HTMLDivElement;
+  private readonly identOtherWsEl: HTMLSpanElement;
+  private readonly identWsEl: HTMLSpanElement;
+  private readonly identBadges: HTMLDivElement;
+  private readonly identHistEl: HTMLSpanElement;
+  private readonly identStatusEl: HTMLSpanElement;
+  private readonly identModelEl: HTMLSpanElement;
+  private readonly identSessEl: HTMLSpanElement;
   private readonly bannerSlot: HTMLDivElement;
 
   private readonly ctxAside: HTMLSpanElement;
@@ -107,7 +127,7 @@ export class SidebarView {
     shell.dataset.fit = '0';
     shell.setAttribute('aria-label', 'Sentra session monitor');
 
-    // Header: wordmark + dashboard, then the provider selector (session details live in the dashboard).
+    // Header: wordmark + dashboard, then the provider selector and compact tracked session identity.
     const top = el('header', 'top-bar anim-shutter');
     const wm = el('div', 'wordmark');
     wm.append(el('span', 'wordmark__name', 'SENTRA'));
@@ -119,8 +139,32 @@ export class SidebarView {
       })
     );
     this.dial = new ProviderSelectorWidget((provider) => post({ type: 'selectProvider', provider }));
+
+    this.identEl = el('div', 'sb-ident');
+    this.identEl.setAttribute('aria-label', 'Tracked session identity');
+    this.identEl.hidden = true;
+    const identRow1 = el('div', 'sb-ident__row');
+    this.identWsGroup = el('div', 'sb-ident__ws-group');
+    this.identOtherWsEl = createMark('▲ OTHER WS', 'attn');
+    this.identOtherWsEl.hidden = true;
+    this.identWsEl = el('span', 'sb-ident__ws');
+    this.identWsGroup.append(this.identOtherWsEl, this.identWsEl);
+
+    this.identBadges = el('div', 'sb-ident__badges');
+    this.identHistEl = createMark('HIST', 'outline');
+    this.identHistEl.hidden = true;
+    this.identStatusEl = createMark('');
+    this.identBadges.append(this.identHistEl, this.identStatusEl);
+    identRow1.append(this.identWsGroup, this.identBadges);
+
+    const identRow2 = el('div', 'sb-ident__row');
+    this.identModelEl = el('span', 'sb-ident__model');
+    this.identSessEl = el('span', 'sb-ident__sess');
+    identRow2.append(this.identModelEl, this.identSessEl);
+    this.identEl.append(identRow1, identRow2);
+
     this.bannerSlot = el('div', 'sb-banner');
-    shell.append(top, this.dial.element, this.bannerSlot);
+    shell.append(top, this.dial.element, this.identEl, this.bannerSlot);
 
     // 01 / Context — current size, personal limit, recent trace (the flexible part of the column)
     const ctx = section('01 / CONTEXT');
@@ -348,6 +392,7 @@ export class SidebarView {
 
   private updateHeader(vm: SidebarViewModel): void {
     this.dial.update(vm.selectedProvider, vm.detectedProviders, vm.otherProviderAlerts, vm.initializing);
+    this.updateIdentity(vm.identity);
 
     this.bannerSlot.replaceChildren();
     const id = vm.identity;
@@ -380,6 +425,54 @@ export class SidebarView {
       );
       this.bannerSlot.append(s);
     }
+  }
+
+  private updateIdentity(id: IdentityVM | null): void {
+    const fullSessId = id ? (id.nativeSessionId ?? id.sessionId) : undefined;
+    const hasSession =
+      id !== null &&
+      id.status !== 'no_session' &&
+      id.status !== 'unavailable' &&
+      fullSessId !== undefined;
+    this.identEl.hidden = !hasSession;
+    if (!hasSession) return;
+
+    const wsMatchNote =
+      id.workspaceMatch === 'matched'
+        ? 'Matches open VS Code workspace'
+        : id.workspaceMatch === 'mismatched'
+          ? 'Different from open VS Code workspace'
+          : id.workspaceMatch === 'no_workspace'
+            ? 'No VS Code workspace open'
+            : 'Workspace match unknown';
+    const ws = id.workspace?.trim();
+    const wsTooltip = `${ws ? `Workspace: ${ws}` : 'Workspace: not reported'}\n${wsMatchNote}`;
+
+    this.identOtherWsEl.hidden = id.workspaceMatch !== 'mismatched';
+    this.identWsEl.textContent = workspaceLabel(ws);
+    this.identWsEl.className = ws ? 'sb-ident__ws' : 'sb-ident__ws is-muted';
+    this.identWsGroup.title = wsTooltip;
+
+    this.identHistEl.hidden = !id.isHistoricalSession;
+    const statusVariant = id.status === 'error' ? 'crit' : id.status === 'active' ? 'ink' : 'muted';
+    this.identStatusEl.className = statusVariant === 'muted' ? 'mark' : `mark mark--${statusVariant}`;
+    this.identStatusEl.textContent = `${id.statusGlyph} ${id.statusCode}`;
+    const badgeNotes = [
+      `Status: ${id.statusLabel}`,
+      ...(id.isHistoricalSession ? ['Historical / latest observed session'] : []),
+      ...(id.ambiguous ? [`Ambiguous (${id.candidateCount} candidates)`] : []),
+    ];
+    this.identBadges.title = badgeNotes.join('\n');
+
+    this.identModelEl.textContent = id.currentModel ?? '—';
+    this.identModelEl.title = `Model: ${id.currentModel ?? 'not observed'}`;
+
+    this.identSessEl.textContent = shortId(fullSessId, 14);
+    const sessLines = [`Session: ${fullSessId}`];
+    if (id.sessionId && id.sessionId !== fullSessId) sessLines.push(`Canonical: ${id.sessionId}`);
+    this.identSessEl.title = sessLines.join('\n');
+
+    this.identEl.title = [wsTooltip, ...badgeNotes, `Model: ${id.currentModel ?? 'not observed'}`, ...sessLines].join('\n');
   }
 
   // Optimistic: the new limit shows at once and is saved once the wheel stops, pinned to its provider.

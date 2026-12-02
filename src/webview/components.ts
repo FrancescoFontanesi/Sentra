@@ -59,6 +59,15 @@ export function shortId(id: string | undefined, max = 14): string {
   return id.length <= max ? id : `${id.slice(0, 6)}..${id.slice(-6)}`;
 }
 
+export function workspaceLabel(workspace: string | undefined): string {
+  const trimmed = workspace?.trim();
+  if (!trimmed) return 'Unknown workspace';
+  const cleaned = trimmed.replace(/[\\/]+$/, '');
+  if (!cleaned) return trimmed;
+  const parts = cleaned.split(/[\\/]+/);
+  return parts[parts.length - 1] || trimmed;
+}
+
 export function createRule(strong = false): HTMLDivElement {
   const r = el('div', strong ? 'hud-rule hud-rule--strong' : 'hud-rule');
   r.setAttribute('aria-hidden', 'true');

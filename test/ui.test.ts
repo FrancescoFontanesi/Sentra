@@ -20,6 +20,7 @@ import {
   buildSidebarViewModel,
   buildStatusBarState,
   downsampleContextSeries,
+  sidebarViewModelSignature,
   type StatusBarState,
 } from '../src/ui/viewmodel.js';
 
@@ -1358,4 +1359,62 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
   midCore.dispose();
 
   core.dispose();
+});
+
+test('PF-002: sidebarViewModelSignature detects session, workspace, model, status, and historical changes', () => {
+  const nowMs = 1_700_000_000_000;
+  const monSnap = makeMonSnapshot([], [], nowMs, []);
+  const mkSnap = (identityOverrides: Partial<ProviderObservatorySnapshot['identity']>) => {
+    const base = createInitialProviderSnapshot('codex', nowMs);
+    return makeObsSnapshot(
+      {
+        ...base,
+        identity: {
+          ...base.identity,
+          status: 'active',
+          sessionId: 'codex:sess-aaa',
+          nativeSessionId: '019d7e31-0000-0000-0000-00000000aaaa',
+          workspace: 'f:\\Sentra',
+          currentModel: 'gpt-5.4',
+          selectionReason: 'workspace_recent',
+          ...identityOverrides,
+        },
+      },
+      undefined,
+      nowMs,
+      undefined,
+      ['codex']
+    );
+  };
+
+  const vmBase = buildSidebarViewModel(mkSnap({}), monSnap, 'codex');
+  const sigBase = sidebarViewModelSignature(vmBase);
+  assert.equal(vmBase.identity?.workspaceMatch, 'matched');
+  assert.equal(vmBase.identity?.isHistoricalSession, false);
+
+  // Same project, different nativeSessionId -> signature must change so Sidebar updates short ID.
+  const vmSameProjNewSess = buildSidebarViewModel(
+    mkSnap({ nativeSessionId: '019d7e31-0000-0000-0000-00000000bbbb' }),
+    monSnap,
+    'codex'
+  );
+  assert.notEqual(sidebarViewModelSignature(vmSameProjNewSess), sigBase);
+
+  // Different workspace -> workspaceMatch flips to mismatched and signature changes.
+  const vmOtherWs = buildSidebarViewModel(mkSnap({ workspace: 'f:\\OtherRepo' }), monSnap, 'codex');
+  assert.equal(vmOtherWs.identity?.workspaceMatch, 'mismatched');
+  assert.notEqual(sidebarViewModelSignature(vmOtherWs), sigBase);
+
+  // Historical session -> isHistoricalSession flips to true and signature changes.
+  const vmHist = buildSidebarViewModel(
+    mkSnap({ status: 'recent', selectionReason: 'most_recent' }),
+    monSnap,
+    'codex'
+  );
+  assert.equal(vmHist.identity?.isHistoricalSession, true);
+  assert.notEqual(sidebarViewModelSignature(vmHist), sigBase);
+
+  // Model change -> signature changes.
+  const vmModel = buildSidebarViewModel(mkSnap({ currentModel: 'gpt-5.4-mini' }), monSnap, 'codex');
+  assert.notEqual(sidebarViewModelSignature(vmModel), sigBase);
 });
