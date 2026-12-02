@@ -145,7 +145,7 @@ export class SidebarView {
     this.identEl.hidden = true;
     const identRow1 = el('div', 'sb-ident__row');
     this.identWsGroup = el('div', 'sb-ident__ws-group');
-    this.identOtherWsEl = createMark('▲ OTHER WS', 'attn');
+    this.identOtherWsEl = createMark('▲ OTHER WS', 'attn-ink');
     this.identOtherWsEl.hidden = true;
     this.identWsEl = el('span', 'sb-ident__ws');
     this.identWsGroup.append(this.identOtherWsEl, this.identWsEl);
@@ -535,7 +535,7 @@ export class SidebarView {
     const n = series.rawPointCount;
     this.chartCountEl.textContent = n > 0 ? `Last ${n}` : '';
     this.chartCountEl.title = `Last ${n} inference${n === 1 ? '' : 's'}`;
-    this.chart.update(series, limit);
+    this.chart.update(series, limit, c.windowTokens);
   }
 
   private updateRate(vm: SidebarViewModel): void {

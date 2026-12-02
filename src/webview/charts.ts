@@ -98,19 +98,19 @@ function fmtAxis(v: number): string {
  */
 export class RecentContextChart {
   readonly element: HTMLDivElement;
-  private last?: { series: DownsampledSeriesVM; limit: number | null };
+  private last?: { series: DownsampledSeriesVM; limit: number | null; windowTokens: number | null };
 
   constructor() {
     this.element = el('div', 'sb-chart');
     if (typeof ResizeObserver !== 'undefined') {
       new ResizeObserver(() => {
-        if (this.last) this.update(this.last.series, this.last.limit);
+        if (this.last) this.update(this.last.series, this.last.limit, this.last.windowTokens);
       }).observe(this.element);
     }
   }
 
-  update(series: DownsampledSeriesVM, limit: number | null): void {
-    this.last = { series, limit };
+  update(series: DownsampledSeriesVM, limit: number | null, windowTokens: number | null = null): void {
+    this.last = { series, limit, windowTokens };
     const rect = this.element.getBoundingClientRect();
     const W = Math.round(rect.width);
     const H = Math.round(rect.height);
@@ -118,7 +118,7 @@ export class RecentContextChart {
     const pts = series.points;
     const firstPt = pts[0];
     const lastPt = pts[pts.length - 1];
-    const sig = `${W}x${H}:${series.rawPointCount}:${firstPt?.timestampMs ?? ''}:${lastPt?.timestampMs ?? ''}:${lastPt?.totalInputTokens ?? ''}:${limit ?? ''}`;
+    const sig = `${W}x${H}:${series.rawPointCount}:${firstPt?.timestampMs ?? ''}:${lastPt?.timestampMs ?? ''}:${lastPt?.totalInputTokens ?? ''}:${limit ?? ''}:${windowTokens ?? ''}`;
     if (this.element.dataset.sig === sig) return;
     this.element.dataset.sig = sig;
 
@@ -129,10 +129,11 @@ export class RecentContextChart {
 
     let maxObs = 0;
     for (const p of pts) if (p.totalInputTokens !== null && p.totalInputTokens > maxObs) maxObs = p.totalInputTokens;
-    const yMax = niceMax(Math.max(maxObs, limit ?? 0));
+    const validWindow = windowTokens !== null && windowTokens > 0 ? windowTokens : null;
+    const yMax = niceMax(Math.max(maxObs, limit ?? 0, validWindow ?? 0));
     const padL = 36;
     const padR = 4;
-    const padT = H < 48 ? 6 : 8;
+    const padT = validWindow !== null && validWindow >= yMax * 0.8 ? 14 : H < 48 ? 6 : 8;
     const padB = H < 48 ? 6 : 8;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -157,6 +158,29 @@ export class RecentContextChart {
       const lbl = svgEl('text', { x: padL - 8, y: y + 4, class: 'sb-chart__tick', 'text-anchor': 'end' });
       lbl.textContent = frac === 0 ? '0' : fmtAxis(yMax * frac);
       svg.append(lbl);
+    }
+
+    if (validWindow !== null) {
+      const wy = yAt(validWindow);
+      svg.append(
+        svgEl('line', {
+          x1: padL,
+          x2: W - padR,
+          y1: wy.toFixed(1),
+          y2: wy.toFixed(1),
+          stroke: 'var(--line-strong)',
+          'stroke-width': 1,
+          'stroke-dasharray': '4 3',
+        })
+      );
+      const wl = svgEl('text', {
+        x: W - padR,
+        y: Math.max(10, wy - 4).toFixed(1),
+        class: 'sb-chart__tick',
+        'text-anchor': 'end',
+      });
+      wl.textContent = `WINDOW ${fmtTokens(validWindow)}`;
+      svg.append(wl);
     }
 
     if (limit !== null) {
