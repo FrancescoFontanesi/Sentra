@@ -2,15 +2,17 @@
 
 All notable changes to **Sentra** are documented in this file.
 
-## [0.1.1] - 2026-12-02
+## [0.1.1] - 2026-12-03
 
 ### Added
+- **Agentic Activity & Contextual Alerting (`PF-006`):** Replaced `04 / ATTENTION REQUIRED` in the Sidebar with `04 / AGENTIC ACTIVITY` (2-column KPI grid for `INFERENCES / TURN` and `CACHE READ / 5M`, borderless linear `CACHE READ SHARE` indicator, and inline contextual alerts), while distributing `context_pressure` and `quota_pressure` directly onto their source sections (`01 / CONTEXT` and `03 / SUBSCRIPTION QUOTA`). Dashboard Preventive Rules Ledger and Status Bar remain unchanged.
 - **Manual Context Capacity (`PF-004`):** Added per-provider settings `sentra.contextCapacity.codex`, `sentra.contextCapacity.claude`, and `sentra.contextCapacity.antigravity` (`integer | null`, range `1000`–`10000000`, default `null`) with live in-memory updates.
 - **Tracked Session Identity in Sidebar (`PF-002`):** Restored a compact two-row session identity block in the Sidebar HUD displaying workspace/project, session status, current model, short session ID, and `OTHER WS` / `HIST` indicators.
 
 ### Changed
+- **Sidebar Visual, Chart & Motion Refinement (`PF-005`):** Rebuilt `RecentContextChart` as a persistent SVG with honest `1:1` scaling, scaled the Sidebar context bar and capped upward `sentra.contextBudget.*` edits against manual `sentra.contextCapacity.*`, refined borderless budget controls with `Decode` value animation, migrated quota tick meters to GPU `scaleY`, and eliminated cross-session counter/meter interpolation.
 - **Dynamic Provider Discovery (`PF-001`):** Sentra now detects locally installed providers dynamically (with absence hysteresis) instead of assuming all three providers are always present, adapting the Sidebar Swiss Index, Status Bar, Monitoring, and Harness Auditor scope accordingly.
-- **Independent Context Budget & Capacity (`PF-004`):** Removed automatic context window detection and decoupled `sentra.contextBudget.*` from `sentra.contextCapacity.*`. When capacity is unconfigured (`null`), `context_pressure` reports `not_evaluable` with no assumed fallback while actual token counters remain unaffected.
+- **Manual Context Capacity Semantics (`PF-004`, `PF-005`):** Removed automatic context window detection; when `sentra.contextCapacity.*` is unconfigured (`null`), `context_pressure` reports `not_evaluable` with no assumed fallback while actual token counters remain unaffected.
 
 ### Fixed
 - **Claude Code Session Selection Stability (`PF-003`):** Eliminated intermittent session flickering via disjoint progressive tail reading (`32 KB` / `128 KB` / `512 KB`) with UTF-8 boundary handling, monotonic cache preservation with head-hash invalidation, `currentSessionId` candidate retention with exact-tie stickiness, and removal of noisy `progress` events from activity recency.

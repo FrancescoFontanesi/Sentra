@@ -36,6 +36,14 @@ export interface AlertItemVM {
   evidence: Array<{ key: string; value: string }>;
 }
 
+export interface ContextualRuleVM {
+  state: AlertState;
+  severity?: AlertSeverity;
+  observedDisplay?: string;
+  summary?: string;
+  reason?: string;
+}
+
 export interface QuotaWindowVM {
   id: string;
   label: string;
@@ -48,7 +56,9 @@ export interface QuotaWindowVM {
   isCached: boolean;
   ageMs?: number;
   severity?: string;
+  alertState?: AlertState;
   alertSeverity?: AlertSeverity;
+  alertSummary?: string;
 }
 
 export interface SubscriptionVM {
@@ -82,7 +92,6 @@ export interface BurnRateVM {
     inferencesInWindow: number;
   };
   ratio: number | null;
-  alertSeverity?: AlertSeverity;
 }
 
 export interface ContextBudgetVM {
@@ -112,7 +121,7 @@ export interface ContextMetricVM {
   isFromLatestInference: boolean;
   timestampMs?: number;
   windowUnavailableReason?: string;
-  alertSeverity?: AlertSeverity;
+  pressureAlert?: ContextualRuleVM;
 }
 
 export interface IdentityVM {
@@ -284,6 +293,20 @@ export type AuditUiState =
   | { status: 'error'; message: string; workspacePath?: string }
   | { status: 'completed'; summary: AuditSummaryVM };
 
+export interface AgenticActivityVM {
+  inferencesInCurrentTurn: number | null;
+  userTurnCount: number | null;
+  latestTurnStatus?: 'started' | 'completed' | 'aborted';
+  turnPhase: TurnPhase;
+  turnPhaseLabel: string;
+  cacheReadTokens5m: number | null;
+  cacheReadSharePercent: number | null;
+  cacheReadWindowCoverage: 'full' | 'partial' | 'unavailable';
+  hasInputInWindow: boolean;
+  agenticIntensity: ContextualRuleVM | null;
+  repeatedContext: ContextualRuleVM | null;
+}
+
 export interface SidebarViewModel {
   updatedAtMs: number;
   initializing: boolean;
@@ -292,19 +315,11 @@ export interface SidebarViewModel {
   otherProviderAlerts: ProviderAlertSummary | null;
   identity: IdentityVM | null;
   coverage: CoverageVM | null;
-  activeAlerts: AlertItemVM[];
-  notEvaluableCount: number;
   context: ContextMetricVM | null;
   burnRate: BurnRateVM | null;
   subscription: SubscriptionVM | null;
   series: DownsampledSeriesVM | null;
-  lastTurn: {
-    inferencesInLatestTurn: number | null;
-    userTurnCount: number | null;
-    latestTurnStatus?: 'started' | 'completed' | 'aborted';
-    agenticAlertSeverity?: AlertSeverity;
-    agenticTurnPhaseLabel?: string;
-  } | null;
+  agenticActivity: AgenticActivityVM | null;
 }
 
 export interface DashboardViewModel {

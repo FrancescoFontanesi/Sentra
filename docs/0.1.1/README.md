@@ -19,3 +19,4 @@ Ogni intervento di manutenzione segue un ciclo di vita strutturato in tre fasi:
 | [PF-003](PF-003-claude-session-selection-stability.md) | Claude Session Selection Stability | Closed |
 | [PF-004](PF-004-manual-context-capacity.md) | Manual Context Capacity | Closed |
 | [PF-005](PF-005-sidebar-visual-motion-refinement.md) | Sidebar Visual & Motion Refinement | Closed |
+| [PF-006](PF-006-agentic-activity-contextual-alerting.md) | Agentic Activity & Contextual Alerting | Closed |

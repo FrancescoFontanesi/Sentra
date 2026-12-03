@@ -1,7 +1,7 @@
 // Operational sidebar (ADR-007 §5): four sections that answer "when should I intervene?".
 // The DOM is mounted once and updated in place; the Context chart takes whatever height is left.
 
-import { stepContextBudget, type AlertItemVM, type IdentityVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
+import { stepContextBudget, type IdentityVM, type SidebarViewModel, type UiProviderId, type WebviewToHostMessage } from '../ui/protocol.js';
 import { RecentContextChart } from './charts.js';
 import {
   createButton,
@@ -16,16 +16,6 @@ import {
   workspaceLabel,
 } from './components.js';
 import { animateCounter, decodeElement, reducedMotion, triggerPulseClass } from './motion.js';
-
-// Plain-language consequence for each preventive rule; thresholds and evidence stay in the dashboard.
-const ALERT_DETAIL: Record<string, (a: AlertItemVM) => string> = {
-  context_pressure: () => 'The model context window is close to full',
-  context_growth: () => 'Input per inference keeps growing',
-  repeated_context_processing: () => 'The same large context is being read again and again',
-  agentic_intensity: (a) => `${a.observedDisplay} in the ${a.turnPhaseLabel ?? 'latest turn'}`,
-  consumption_acceleration: () => 'Input per minute rose sharply against the previous 5 min',
-  quota_pressure: (a) => `${a.observedDisplay} of this window used`,
-};
 
 interface QuotaRow {
   root: HTMLDivElement;
@@ -59,11 +49,12 @@ function divider(): HTMLDivElement {
   return d;
 }
 
-function kv(label: string): { row: HTMLDivElement; value: HTMLSpanElement } {
+function kv(label: string): { row: HTMLDivElement; key: HTMLSpanElement; value: HTMLSpanElement } {
   const row = el('div', 'sb-kv');
+  const key = el('span', 'sb-kv__k', label);
   const value = el('span', 'sb-kv__v', '—');
-  row.append(el('span', 'sb-kv__k', label), value);
-  return { row, value };
+  row.append(key, value);
+  return { row, key, value };
 }
 
 const PROVIDER_PREFIX_RE: Record<UiProviderId, RegExp> = {
@@ -91,6 +82,7 @@ export class SidebarView {
   private readonly identSessEl: HTMLSpanElement;
   private readonly bannerSlot: HTMLDivElement;
 
+  private readonly ctxTag: HTMLElement;
   private readonly ctxAside: HTMLSpanElement;
   private readonly ctxValueEl: HTMLSpanElement;
   private readonly limitBtn: HTMLButtonElement;
@@ -116,19 +108,26 @@ export class SidebarView {
   private readonly quotaHost: HTMLDivElement;
   private readonly quotaRows = new Map<string, QuotaRow>();
 
-  private readonly attnTag: HTMLElement;
-  private readonly attnIndexEl: HTMLElement | null;
-  private readonly attnAside: HTMLSpanElement;
-  private readonly attnList: HTMLUListElement;
-  private readonly attnFoot: HTMLDivElement;
-  private readonly attnLackEl: HTMLParagraphElement;
-  private readonly attnFootBtn: HTMLButtonElement;
+  private readonly agenticTag: HTMLElement;
+  private readonly agenticIndexEl: HTMLElement | null;
+  private readonly agenticAside: HTMLSpanElement;
+  private readonly turnCol: HTMLDivElement;
+  private readonly turnKeyEl: HTMLSpanElement;
+  private readonly turnValEl: HTMLSpanElement;
+  private readonly cacheCol: HTMLDivElement;
+  private readonly cacheValEl: HTMLSpanElement;
+  private readonly shareRow: HTMLDivElement;
+  private readonly shareValEl: HTMLSpanElement;
+  private readonly shareBar: HTMLDivElement;
+  private readonly shareFill: HTMLDivElement;
+  private readonly agenticAlertEl: HTMLParagraphElement;
+  private readonly agenticFoot: HTMLDivElement;
   private readonly telemetryNodes: HTMLElement[];
   private readonly shell: HTMLElement;
   private fitFrame = 0;
-  private limitSnapFrame = 0;
-  private lastAttnSig = '';
-  private lastAttnDomSig = '';
+  private snapFrame = 0;
+  private lastCtxAlertSig = '';
+  private lastAgenticAlertSig = '';
   private lastContextKey?: string;
   private lastVm?: SidebarViewModel;
   private pendingLimit: number | null = null;
@@ -184,6 +183,7 @@ export class SidebarView {
 
     // 01 / Context — current size, personal limit, recent trace (the flexible part of the column)
     const ctx = section('01 / CONTEXT');
+    this.ctxTag = ctx.head.firstElementChild as HTMLElement;
     this.ctxAside = ctx.aside;
     const big = el('div', 'sb-big');
     this.ctxValueEl = el('span', 'sb-big__num', '—');
@@ -260,25 +260,49 @@ export class SidebarView {
     this.quotaHost = el('div', 'sb-quota');
     quota.root.append(this.quotaHost);
 
-    // 04 / Attention required — named conditions, one line when there are none
-    const attn = section('04 / ATTENTION REQUIRED');
-    this.attnTag = attn.head.firstElementChild as HTMLElement;
-    this.attnIndexEl = this.attnTag.querySelector('b');
-    this.attnAside = attn.aside;
-    this.attnList = el('ul', 'sb-attn');
-    this.attnLackEl = el('p', 'sb-attn-note');
-    attn.root.append(this.attnLackEl, this.attnList);
+    // 04 / Agentic activity — 2-column KPI grid (turn inferences + 5m cache read), linear share bar, contextual alert
+    const agentic = section('04 / AGENTIC ACTIVITY');
+    agentic.root.classList.add('sb-agentic');
+    this.agenticTag = agentic.head.firstElementChild as HTMLElement;
+    this.agenticIndexEl = this.agenticTag.querySelector('b');
+    this.agenticAside = agentic.aside;
 
-    this.attnFoot = el('div', 'sb-foot');
-    this.attnFootBtn = createButton('Inspect session ↗', () => post({ type: 'openDashboard', view: 'observatory' }), {
-      variant: 'bare',
-      ariaLabel: 'Inspect this session in the dashboard',
-    });
-    this.attnFoot.append(this.attnFootBtn);
+    const kpiGrid = el('div', 'sb-agentic__grid');
+    this.turnCol = el('div', 'sb-agentic__cell');
+    this.turnKeyEl = el('span', 'sb-kv__k', 'Inferences / turn');
+    this.turnValEl = el('span', 'sb-agentic__num', '—');
+    this.turnCol.append(this.turnKeyEl, this.turnValEl);
+
+    this.cacheCol = el('div', 'sb-agentic__cell');
+    this.cacheValEl = el('span', 'sb-agentic__num', '—');
+    this.cacheCol.append(el('span', 'sb-kv__k', 'Cache read / 5m'), this.cacheValEl);
+    kpiGrid.append(this.turnCol, this.cacheCol);
+
+    this.shareRow = el('div', 'sb-share-row');
+    const shareHead = kv('Cache read share');
+    this.shareValEl = shareHead.value;
+    this.shareBar = el('div', 'sb-share');
+    this.shareBar.setAttribute('aria-hidden', 'true');
+    this.shareFill = el('div', 'sb-share__fill');
+    this.shareBar.append(this.shareFill);
+    this.shareRow.append(shareHead.row, this.shareBar);
+
+    this.agenticAlertEl = el('p', 'sb-agentic__alert');
+    this.agenticAlertEl.hidden = true;
+
+    agentic.root.append(kpiGrid, this.shareRow, this.agenticAlertEl);
+
+    this.agenticFoot = el('div', 'sb-foot');
+    this.agenticFoot.append(
+      createButton('Inspect session ↗', () => post({ type: 'openDashboard', view: 'observatory' }), {
+        variant: 'bare',
+        ariaLabel: 'Inspect this session in the dashboard',
+      })
+    );
 
     const ctxDiv = divider();
     const rateDiv = divider();
-    const attnDiv = divider();
+    const agenticDiv = divider();
     this.telemetryNodes = [
       ctxDiv,
       ctx.root,
@@ -287,9 +311,9 @@ export class SidebarView {
       rate.root,
       this.quotaDiv,
       quota.root,
-      attnDiv,
-      attn.root,
-      this.attnFoot,
+      agenticDiv,
+      agentic.root,
+      this.agenticFoot,
     ];
 
     shell.append(...this.telemetryNodes);
@@ -306,28 +330,14 @@ export class SidebarView {
 
   /**
    * Keeps the whole sidebar inside the view without scrolling. The chart gives way first (flex);
-   * then fit levels 1–4 tighten the layout without dropping data (details move to tooltips);
-   * level 5 shrinks the chart to a strip, level 6 hides it (the figures stay); then trailing
-   * conditions fold into "+N more ↗".
-   * Scrolling is the last resort for tiny views.
+   * then fit levels 1–4 tighten the layout without dropping data; level 5 shrinks the chart
+   * and share bar, level 6 hides the chart (the figures stay). Scrolling is the last resort.
    */
   private fit(): void {
     const s = this.shell;
     const over = () => s.scrollHeight > s.clientHeight + 1;
-    const items = [...this.attnList.children] as HTMLElement[];
-    for (const li of items) li.hidden = false;
     s.dataset.fit = '0';
     for (let level = 1; level <= 6 && over(); level += 1) s.dataset.fit = String(level);
-    let folded = 0;
-    while (over() && folded < items.length - 1) {
-      folded += 1;
-      items[items.length - folded]!.hidden = true;
-    }
-    this.attnFootBtn.textContent = folded > 0 ? `+${folded} more ↗` : 'Inspect session ↗';
-    this.attnFootBtn.setAttribute(
-      'aria-label',
-      folded > 0 ? `${folded} more condition${folded === 1 ? '' : 's'}: inspect in the dashboard` : 'Inspect this session in the dashboard'
-    );
     if (over()) s.dataset.fit = 'overflow';
   }
 
@@ -353,7 +363,8 @@ export class SidebarView {
       vm.context !== null &&
       vm.burnRate !== null &&
       vm.subscription !== null &&
-      vm.series !== null;
+      vm.series !== null &&
+      vm.agenticActivity !== null;
 
     this.updateHeader(vm);
     for (const node of this.telemetryNodes) node.hidden = !hasProvider;
@@ -362,14 +373,20 @@ export class SidebarView {
       const switched = this.lastContextKey !== undefined && this.lastContextKey !== ctxKey;
       this.lastContextKey = ctxKey;
       if (switched) {
-        cancelAnimationFrame(this.limitSnapFrame);
+        cancelAnimationFrame(this.snapFrame);
         this.limitBar.classList.add('is-snap');
-        this.limitSnapFrame = requestAnimationFrame(() => this.limitBar.classList.remove('is-snap'));
+        this.shareBar.classList.add('is-snap');
+        this.lastCtxAlertSig = '';
+        this.lastAgenticAlertSig = '';
+        this.snapFrame = requestAnimationFrame(() => {
+          this.limitBar.classList.remove('is-snap');
+          this.shareBar.classList.remove('is-snap');
+        });
       }
       this.updateContext(vm, ctxKey);
       this.updateRate(vm, ctxKey);
       this.updateQuota(vm, ctxKey);
-      this.updateAttention(vm);
+      this.updateAgentic(vm);
     }
     this.fit();
     if (hasProvider && vm.series && vm.context) {
@@ -407,7 +424,7 @@ export class SidebarView {
       add(divs[i], 'sb-intro-rule', Math.max(0, delay - 20));
       add(sec, 'sb-intro', delay);
       if (i === 0) add(chartBox, 'sb-intro', delay + 20);
-      if (i === secs.length - 1) add(this.attnFoot, 'sb-intro', delay + 20);
+      if (i === secs.length - 1) add(this.agenticFoot, 'sb-intro', delay + 20);
     });
 
     this.chart.playIntroOnce();
@@ -521,7 +538,6 @@ export class SidebarView {
       this.post({ type: 'setContextBudget', tokens: next, provider: targetProvider });
     }, 400);
     this.updateContext(vm, this.lastContextKey, true);
-    this.updateAttention(vm);
     this.fit();
     if (vm.series && vm.context) {
       this.chart.update(vm.series, this.currentLimit(vm), vm.context.windowTokens);
@@ -540,9 +556,34 @@ export class SidebarView {
     const limit = this.currentLimit(vm);
     const cur = c.currentTokens;
     const over = limit !== null && cur !== null && cur > limit;
+    const pressure = c.pressureAlert;
+    const pressureActive = pressure?.state === 'active';
+    const pressureCrit = pressureActive && pressure.severity === 'critical';
 
-    this.ctxAside.textContent = cur !== null && !c.isFromLatestInference ? 'From an earlier inference' : '';
-    this.ctxValueEl.classList.toggle('crit-ink', over);
+    if (pressureActive) {
+      this.ctxAside.className = pressureCrit ? 'sb-aside crit-ink' : 'sb-aside is-warn';
+      this.ctxAside.textContent = `${pressureCrit ? '×' : '▲'} ${pressure.observedDisplay ?? 'High'} window`;
+      this.ctxAside.title = pressure.summary ?? 'Context window pressure';
+    } else if (cur !== null && !c.isFromLatestInference) {
+      this.ctxAside.className = 'sb-aside';
+      this.ctxAside.textContent = 'From an earlier inference';
+      this.ctxAside.title = pressure?.summary ?? '';
+    } else if (pressure?.state === 'not_evaluable') {
+      this.ctxAside.className = 'sb-aside is-dim';
+      this.ctxAside.textContent = '— Window N/A';
+      this.ctxAside.title = pressure.summary ?? 'Context window pressure not evaluable';
+    } else {
+      this.ctxAside.className = 'sb-aside';
+      this.ctxAside.textContent = '';
+      this.ctxAside.title = '';
+    }
+    const ctxAlertSig = pressureActive ? `${pressure.severity}:${pressure.observedDisplay ?? ''}` : '';
+    if (ctxAlertSig && ctxAlertSig !== this.lastCtxAlertSig) {
+      triggerPulseClass(this.ctxTag, pressureCrit ? 'anim-crit-pulse' : 'anim-alert-pulse');
+    }
+    this.lastCtxAlertSig = ctxAlertSig;
+
+    this.ctxValueEl.classList.toggle('crit-ink', over || pressureCrit);
     animateCounter(this.ctxValueEl, cur, (v) => fmtTokens(v), '—', ctxKey);
 
     const valText = limit !== null ? fmtLimit(limit) : 'Set limit';
@@ -626,7 +667,7 @@ export class SidebarView {
     const disabled = Boolean(sub.disabled);
     this.quotaDiv.hidden = disabled;
     this.quotaSec.hidden = disabled;
-    if (this.attnIndexEl) this.attnIndexEl.textContent = disabled ? '03 /' : '04 /';
+    if (this.agenticIndexEl) this.agenticIndexEl.textContent = disabled ? '03 /' : '04 /';
     if (disabled) {
       this.quotaRows.clear();
       this.quotaHost.replaceChildren();
@@ -675,73 +716,134 @@ export class SidebarView {
       }
       const unavailable = w.isStale || w.resetPassed;
       const left = w.remainingPercent ?? (w.usedPercent !== null ? 100 - w.usedPercent : null);
-      const crit = w.alertSeverity === 'critical';
+      const crit = !unavailable && w.alertSeverity === 'critical';
+      const warn = !unavailable && w.alertSeverity === 'warning';
+      const notEval = !unavailable && w.alertState === 'not_evaluable';
       const cleanLabel = stripProviderPrefix(w.label, vm.selectedProvider);
       row.label.textContent = w.resetsAtMs !== undefined && !unavailable ? `${cleanLabel} · resets ${fmtClock(w.resetsAtMs)}` : cleanLabel;
-      row.value.className = crit ? 'sb-kv__v crit-ink' : 'sb-kv__v';
-      row.value.textContent = unavailable ? 'Unavailable' : left !== null ? `${left.toFixed(0)}% left` : '—';
+      row.value.className = crit ? 'sb-kv__v crit-ink' : unavailable || notEval || left === null ? 'sb-kv__v is-dim' : 'sb-kv__v';
+      row.value.textContent = unavailable
+        ? 'Unavailable'
+        : left === null
+          ? '—'
+          : crit
+            ? `× ${left.toFixed(0)}% left`
+            : warn
+              ? `▲ ${left.toFixed(0)}% left`
+              : notEval
+                ? `— ${left.toFixed(0)}%`
+                : `${left.toFixed(0)}% left`;
+      row.root.title = w.alertSummary ?? (unavailable ? 'Quota observation expired' : '');
       row.meter.update(unavailable ? null : left, crit, false, ctxKey);
     }
   }
 
-  private updateAttention(vm: SidebarViewModel): void {
-    const items: Array<{ crit: boolean; title: string; detail: string }> = [];
-    const limit = this.currentLimit(vm);
-    if (limit !== null && vm.context && vm.context.currentTokens !== null && vm.context.currentTokens > limit) {
-      items.push({ crit: false, title: 'Context above personal limit', detail: 'Consider reviewing the context' });
-    }
-    for (const a of vm.activeAlerts) {
-      items.push({
-        crit: a.severity === 'critical',
-        title: a.label,
-        detail: ALERT_DETAIL[a.ruleId]?.(a) ?? a.summary,
-      });
-    }
+  private updateAgentic(vm: SidebarViewModel): void {
+    const ag = vm.agenticActivity;
+    if (!ag) return;
 
-    // Critical first, so folding under "+N more" never hides one before a warning.
-    items.sort((x, y) => Number(y.crit) - Number(x.crit));
-
-    // Unevaluable checks are reported explicitly and never folded into "All clear".
-    const lacking = vm.notEvaluableCount;
     const hasInspectableSession =
       vm.identity !== null &&
       vm.identity.status !== 'no_session' &&
       vm.identity.status !== 'unavailable' &&
       vm.identity.status !== 'initializing';
 
-    if (items.length > 0) {
-      this.attnAside.textContent = '';
-      this.attnLackEl.hidden = lacking === 0;
-      this.attnLackEl.textContent = `□ ${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
-    } else if (lacking > 0) {
-      this.attnAside.textContent = `${lacking} not evaluable`;
-      this.attnLackEl.hidden = false;
-      this.attnLackEl.textContent = `□ ${lacking} check${lacking === 1 ? ' has' : 's have'} insufficient data`;
+    // 1. Inferences / turn + agentic_intensity
+    const agRule = ag.agenticIntensity;
+    const agActive = agRule?.state === 'active';
+    const agCrit = agActive && agRule.severity === 'critical';
+    this.turnKeyEl.textContent = 'Inferences / turn';
+
+    if (ag.inferencesInCurrentTurn !== null) {
+      this.turnValEl.textContent = ag.inferencesInCurrentTurn.toLocaleString('en-US');
+      this.turnValEl.className = agCrit ? 'sb-agentic__num crit-ink' : 'sb-agentic__num';
     } else {
-      this.attnAside.textContent = 'All clear';
-      this.attnLackEl.hidden = false;
-      this.attnLackEl.textContent = '■ All checks nominal';
+      this.turnValEl.textContent = '—';
+      this.turnValEl.className = 'sb-agentic__num is-dim';
+    }
+    this.turnCol.title = [
+      `Primary session direct inferences (${ag.turnPhaseLabel})`,
+      agRule?.summary ?? (ag.inferencesInCurrentTurn === null ? 'User turns not reconstructible' : ''),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    // 2. Cache read / 5m + repeated_context_processing
+    const repRule = ag.repeatedContext;
+    const repActive = repRule?.state === 'active';
+    const repCrit = repActive && repRule.severity === 'critical';
+    if (ag.cacheReadTokens5m !== null) {
+      this.cacheValEl.textContent = fmtTokens(ag.cacheReadTokens5m);
+      this.cacheValEl.className = repCrit ? 'sb-agentic__num crit-ink' : 'sb-agentic__num';
+    } else {
+      this.cacheValEl.textContent = '—';
+      this.cacheValEl.className = 'sb-agentic__num is-dim';
+    }
+    this.cacheCol.title = [
+      `Session total · last 5 min (${ag.cacheReadWindowCoverage})`,
+      repRule?.summary ?? (ag.cacheReadTokens5m === null ? 'Cache read rate unavailable' : ''),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    // 3. Cache read share (borderless linear indicator; distinguishes 0% observed vs no input vs unavailable)
+    const share = ag.cacheReadSharePercent;
+    if (share !== null) {
+      this.shareValEl.textContent = `${Math.round(share)}%`;
+      this.shareValEl.className = repCrit ? 'sb-kv__v crit-ink' : 'sb-kv__v';
+      this.shareFill.style.width = `${share.toFixed(1)}%`;
+    } else {
+      this.shareValEl.textContent = '—';
+      this.shareValEl.className = 'sb-kv__v is-dim';
+      this.shareFill.style.width = '0%';
+    }
+    this.shareBar.classList.toggle('is-crit', repCrit);
+    this.shareBar.classList.toggle('is-empty', share === null);
+    this.shareRow.title =
+      share !== null
+        ? `Cache read share of 5-min input (session total): ${share.toFixed(1)}%`
+        : ag.cacheReadWindowCoverage !== 'unavailable' && !ag.hasInputInWindow
+          ? 'No input processed in the last 5 min'
+          : (repRule?.summary ?? 'Cache read share unavailable');
+
+    // 4. Contextual alert line below the share bar (only when active; never duplicates numbers)
+    const alertParts: string[] = [];
+    if (agActive) {
+      const phaseSuffix = ag.latestTurnStatus === 'completed' ? ' (last turn)' : ag.latestTurnStatus === 'aborted' ? ' (aborted)' : '';
+      alertParts.push(`${agCrit ? '×' : '▲'} High inference count${phaseSuffix}`);
+    }
+    if (repActive) alertParts.push(`${repCrit ? '×' : '▲'} Repeated context processing`);
+    this.agenticAlertEl.hidden = alertParts.length === 0;
+    if (alertParts.length > 0) {
+      this.agenticAlertEl.textContent = alertParts.join(' · ');
+      this.agenticAlertEl.className = agCrit || repCrit ? 'sb-agentic__alert crit-ink' : 'sb-agentic__alert';
+      this.agenticAlertEl.title = [agActive ? agRule?.summary : '', repActive ? repRule?.summary : ''].filter(Boolean).join('\n');
     }
 
-    this.attnList.hidden = items.length === 0;
-    this.attnFoot.hidden = !hasInspectableSession;
-    const domSig = items.map((it) => `${it.crit ? 1 : 0}:${it.title}:${it.detail}`).join('|');
-    if (domSig !== this.lastAttnDomSig) {
-      this.lastAttnDomSig = domSig;
-      this.attnList.replaceChildren(
-        ...items.map((it) => {
-          const li = el('li', it.crit ? 'sb-attn__item is-crit' : 'sb-attn__item');
-          li.title = it.detail; // still readable when a fit level hides the detail line
-          li.append(el('span', 'sb-attn__glyph', it.crit ? '×' : '▲'), el('span', 'sb-strong', it.title), el('span', 'sb-text', it.detail));
-          return li;
-        })
-      );
+    // Section aside: explicit not-evaluable disclosure only (active alerts appear inline below the share bar)
+    const agNotEval = agRule?.state === 'not_evaluable';
+    const repNotEval = repRule?.state === 'not_evaluable';
+    if (!agActive && !repActive && (agNotEval || repNotEval)) {
+      this.agenticAside.className = 'sb-aside is-dim';
+      this.agenticAside.textContent = agNotEval && repNotEval ? 'Not eval' : '1 not eval';
+      this.agenticAside.title = [agNotEval ? agRule?.summary : '', repNotEval ? repRule?.summary : ''].filter(Boolean).join('\n');
+    } else {
+      this.agenticAside.className = 'sb-aside';
+      this.agenticAside.textContent = '';
+      this.agenticAside.title = '';
     }
 
-    const sig = items.map((it) => it.title).join('|');
-    if (sig && sig !== this.lastAttnSig) {
-      triggerPulseClass(this.attnTag, items.some((it) => it.crit) ? 'anim-crit-pulse' : 'anim-alert-pulse');
+    this.agenticFoot.hidden = !hasInspectableSession;
+
+    const alertSig = [
+      agActive ? `ag:${agRule?.severity}` : '',
+      repActive ? `rep:${repRule?.severity}` : '',
+    ]
+      .filter(Boolean)
+      .join('|');
+    if (alertSig && alertSig !== this.lastAgenticAlertSig) {
+      triggerPulseClass(this.agenticTag, agCrit || repCrit ? 'anim-crit-pulse' : 'anim-alert-pulse');
     }
-    this.lastAttnSig = sig;
+    this.lastAgenticAlertSig = alertSig;
   }
 }

@@ -10,14 +10,15 @@ import {
   type ProviderObservatorySnapshot,
 } from '../observatory/metrics.js';
 import type {
+  AgenticActivityVM,
   AlertItemVM,
-  AlertSeverity,
   AuditProviderSummaryVM,
   AuditSummaryVM,
   AuditUiState,
   BurnRateVM,
   ChartPointVM,
   ContextMetricVM,
+  ContextualRuleVM,
   CoverageVM,
   DashboardViewId,
   DashboardViewModel,
@@ -106,14 +107,15 @@ function fmtNum(n: number, unit?: string): string {
   return n.toLocaleString('en-US');
 }
 
-function highestAlertSeverity(alerts: readonly PreventiveAlert[], ruleIds: readonly string[]): AlertSeverity | undefined {
-  let found: AlertSeverity | undefined;
-  for (const a of alerts) {
-    if (a.state !== 'active' || !ruleIds.includes(a.ruleId)) continue;
-    if (a.severity === 'critical') return 'critical';
-    if (a.severity === 'warning') found = 'warning';
-  }
-  return found;
+function projectContextualRule(alert: PreventiveAlert | undefined): ContextualRuleVM | null {
+  if (!alert) return null;
+  return {
+    state: alert.state,
+    ...(alert.severity !== undefined ? { severity: alert.severity } : {}),
+    ...(alert.observedValue !== undefined ? { observedDisplay: fmtNum(alert.observedValue, alert.unit) } : {}),
+    summary: alert.summary,
+    ...(alert.coverage.reason !== undefined ? { reason: alert.coverage.reason } : {}),
+  };
 }
 
 function summarizeProviderAlerts(provider: UiProviderId, mon: ProviderMonitoringSnapshot): ProviderAlertSummary {
@@ -259,7 +261,7 @@ function projectContext(
   budgetTokens?: number | null
 ): ContextMetricVM {
   const ctx = snap.context;
-  const alertSeverity = highestAlertSeverity(alerts, ['context_pressure', 'context_growth']);
+  const pressureAlert = projectContextualRule(alerts.find((a) => a.ruleId === 'context_pressure'));
   const windowUnavailableReason =
     ctx.contextWindowTokens === undefined ? 'WINDOW N/A · NOT CONFIGURED' : undefined;
 
@@ -276,11 +278,11 @@ function projectContext(
     isFromLatestInference: ctx.isCurrentContextFromLatestInference,
     ...(ctx.currentContextTimestampMs !== undefined ? { timestampMs: ctx.currentContextTimestampMs } : {}),
     ...(windowUnavailableReason !== undefined ? { windowUnavailableReason } : {}),
-    ...(alertSeverity !== undefined ? { alertSeverity } : {}),
+    ...(pressureAlert !== null ? { pressureAlert } : {}),
   };
 }
 
-function projectBurnRate(snap: ProviderObservatorySnapshot, alerts: readonly PreventiveAlert[]): BurnRateVM {
+function projectBurnRate(snap: ProviderObservatorySnapshot): BurnRateVM {
   const br = snap.burnRate;
   const prev = br.previousWindow;
   const ratio =
@@ -289,7 +291,6 @@ function projectBurnRate(snap: ProviderObservatorySnapshot, alerts: readonly Pre
     prev.inputTokensPerMin > 0
       ? Number((br.inputTokensPerMin / prev.inputTokensPerMin).toFixed(2))
       : null;
-  const alertSeverity = highestAlertSeverity(alerts, ['repeated_context_processing', 'consumption_acceleration']);
 
   return {
     windowMinutes: br.windowMinutes,
@@ -310,22 +311,13 @@ function projectBurnRate(snap: ProviderObservatorySnapshot, alerts: readonly Pre
       inferencesInWindow: prev?.inferencesInWindow ?? 0,
     },
     ratio,
-    ...(alertSeverity !== undefined ? { alertSeverity } : {}),
   };
 }
 
-function quotaAlertSeverityFor(alerts: readonly PreventiveAlert[], category: string, windowId: string): AlertSeverity | undefined {
-  for (const a of alerts) {
-    if (
-      a.ruleId === 'quota_pressure' &&
-      a.state === 'active' &&
-      a.quotaCategory === category &&
-      a.quotaWindowId === windowId
-    ) {
-      return a.severity;
-    }
-  }
-  return undefined;
+function quotaAlertFor(alerts: readonly PreventiveAlert[], category: string, windowId: string): PreventiveAlert | undefined {
+  return alerts.find(
+    (a) => a.ruleId === 'quota_pressure' && a.quotaCategory === category && a.quotaWindowId === windowId
+  );
 }
 
 function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly PreventiveAlert[]): SubscriptionVM {
@@ -361,7 +353,8 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
                 : w.windowMinutes === 10080
                   ? '7 days'
                   : w.windowId.toUpperCase();
-        const alertSeverity = quotaAlertSeverityFor(alerts, catAlertKey, w.windowId);
+        const qAlert = quotaAlertFor(alerts, catAlertKey, w.windowId);
+        const alertSeverity = qAlert?.state === 'active' ? qAlert.severity : undefined;
         windows.push({
           id: `${cat.categoryKey}:${w.windowId}`,
           label,
@@ -373,6 +366,7 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
           isStale: w.ageMs !== undefined && w.ageMs > 15 * 60 * 1000,
           isCached: false,
           ...(w.ageMs !== undefined ? { ageMs: w.ageMs } : {}),
+          ...(qAlert !== undefined ? { alertState: qAlert.state, alertSummary: qAlert.summary } : {}),
           ...(alertSeverity !== undefined ? { alertSeverity } : {}),
         });
       }
@@ -390,7 +384,8 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
           .replace('seven_day_opus', '7D OPUS')
           .replace('seven_day', '7D')
           .toUpperCase();
-        const alertSeverity = quotaAlertSeverityFor(alerts, 'claude:cached_utilization', w.windowId);
+        const qAlert = quotaAlertFor(alerts, 'claude:cached_utilization', w.windowId);
+        const alertSeverity = qAlert?.state === 'active' ? qAlert.severity : undefined;
         windows.push({
           id: w.windowId,
           label,
@@ -403,6 +398,7 @@ function projectSubscription(snap: ProviderObservatorySnapshot, alerts: readonly
           isCached: true,
           ...(cached.ageMs !== undefined ? { ageMs: cached.ageMs } : {}),
           ...(w.severity !== undefined ? { severity: w.severity } : {}),
+          ...(qAlert !== undefined ? { alertState: qAlert.state, alertSummary: qAlert.summary } : {}),
           ...(alertSeverity !== undefined ? { alertSeverity } : {}),
         });
       }
@@ -594,6 +590,47 @@ export function downsampleContextSeries(
   return result;
 }
 
+function projectAgenticActivity(
+  snap: ProviderObservatorySnapshot,
+  alerts: readonly PreventiveAlert[]
+): AgenticActivityVM {
+  const ag = snap.agentic;
+  const br = snap.burnRate;
+  const turnPhase: TurnPhase =
+    ag.latestTurnStatus === 'started'
+      ? 'current'
+      : ag.latestTurnStatus === 'completed'
+        ? 'completed'
+        : ag.latestTurnStatus === 'aborted'
+          ? 'aborted'
+          : 'latest_observed';
+
+  const brAvailable = br.windowCoverage !== 'unavailable';
+  const cacheReadTokens5m =
+    brAvailable && br.cacheReadTokensPerMin !== undefined
+      ? Math.round(br.cacheReadTokensPerMin * br.windowMinutes)
+      : null;
+  const hasInputInWindow = brAvailable && br.inputTokensPerMin !== undefined && br.inputTokensPerMin > 0;
+  const cacheReadSharePercent =
+    hasInputInWindow && br.cacheReadTokensPerMin !== undefined
+      ? Number(Math.min(100, Math.max(0, (br.cacheReadTokensPerMin / br.inputTokensPerMin!) * 100)).toFixed(1))
+      : null;
+
+  return {
+    inferencesInCurrentTurn: ag.inferencesInLatestTurn ?? null,
+    userTurnCount: ag.userTurnCount ?? null,
+    ...(ag.latestTurnStatus !== undefined ? { latestTurnStatus: ag.latestTurnStatus } : {}),
+    turnPhase,
+    turnPhaseLabel: TURN_PHASE_LABELS[turnPhase],
+    cacheReadTokens5m,
+    cacheReadSharePercent,
+    cacheReadWindowCoverage: br.windowCoverage,
+    hasInputInWindow,
+    agenticIntensity: projectContextualRule(alerts.find((a) => a.ruleId === 'agentic_intensity')),
+    repeatedContext: projectContextualRule(alerts.find((a) => a.ruleId === 'repeated_context_processing')),
+  };
+}
+
 export function buildSidebarViewModel(
   obs: ObservatorySnapshot,
   mon: MonitoringSnapshot,
@@ -614,23 +651,17 @@ export function buildSidebarViewModel(
       otherProviderAlerts: null,
       identity: null,
       coverage: null,
-      activeAlerts: [],
-      notEvaluableCount: 0,
       context: null,
       burnRate: null,
       subscription: null,
       series: null,
-      lastTurn: null,
+      agenticActivity: null,
     };
   }
 
   const otherProvider = nextProviderInCycle(effectiveSelected, detected);
   const snap = obs.providers[effectiveSelected];
   const provMon = mon.providers[effectiveSelected];
-  const projectedAlerts = sortAlerts(provMon.alerts.map(projectAlert));
-  const activeAlerts = projectedAlerts.filter((a) => a.state === 'active');
-  const notEvaluableCount = projectedAlerts.filter((a) => a.state === 'not_evaluable').length;
-  const agenticAlert = projectedAlerts.find((a) => a.ruleId === 'agentic_intensity' && a.state === 'active');
 
   return {
     updatedAtMs: Math.max(snap.updatedAtMs, provMon.updatedAtMs),
@@ -640,10 +671,8 @@ export function buildSidebarViewModel(
     otherProviderAlerts: otherProvider ? summarizeProviderAlerts(otherProvider, mon.providers[otherProvider]) : null,
     identity: projectIdentity(snap, obs.workspace),
     coverage: projectCoverage(snap),
-    activeAlerts,
-    notEvaluableCount,
     context: projectContext(snap, provMon.alerts, contextBudgetTokens),
-    burnRate: projectBurnRate(snap, provMon.alerts),
+    burnRate: projectBurnRate(snap),
     subscription: projectSubscription(snap, provMon.alerts),
     // Sidebar shows recent behaviour only; compactions and model changes live in the dashboard.
     series: (() => {
@@ -654,13 +683,7 @@ export function buildSidebarViewModel(
       }
       return cached;
     })(),
-    lastTurn: {
-      inferencesInLatestTurn: snap.agentic.inferencesInLatestTurn ?? null,
-      userTurnCount: snap.agentic.userTurnCount ?? null,
-      ...(snap.agentic.latestTurnStatus !== undefined ? { latestTurnStatus: snap.agentic.latestTurnStatus } : {}),
-      ...(agenticAlert?.severity !== undefined ? { agenticAlertSeverity: agenticAlert.severity } : {}),
-      ...(agenticAlert?.turnPhaseLabel !== undefined ? { agenticTurnPhaseLabel: agenticAlert.turnPhaseLabel } : {}),
-    },
+    agenticActivity: projectAgenticActivity(snap, provMon.alerts),
   };
 }
 
@@ -999,8 +1022,6 @@ export function sidebarViewModelSignature(vm: SidebarViewModel): string {
         ]
       : null,
     cov: vm.coverage ? [vm.coverage.level, vm.coverage.inferencesTotal, vm.coverage.notes.length] : null,
-    al: vm.activeAlerts.map((a) => [a.id, a.severity, a.observedDisplay, a.turnPhase, a.summary]),
-    ne: vm.notEvaluableCount,
     ctx: vm.context
       ? [
           vm.context.currentTokens,
@@ -1012,22 +1033,24 @@ export function sidebarViewModelSignature(vm: SidebarViewModel): string {
           vm.context.budget.theoreticalInputReductionPercent,
           vm.context.budget.coverage,
           vm.context.isFromLatestInference,
-          vm.context.alertSeverity,
+          vm.context.pressureAlert?.state,
+          vm.context.pressureAlert?.severity,
+          vm.context.pressureAlert?.observedDisplay,
         ]
       : null,
     ser: vm.series ? [vm.series.rawPointCount, vm.series.renderedPointCount, vm.series.compactions.length] : null,
     br: vm.burnRate
-      ? [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio, vm.burnRate.alertSeverity]
+      ? [vm.burnRate.coverage, vm.burnRate.inputPerMin, vm.burnRate.cacheReadPerMin, vm.burnRate.inferencesPerMin, vm.burnRate.previous.inputPerMin, vm.burnRate.ratio]
       : null,
     sub: vm.subscription
       ? [
           vm.subscription.freshness,
           vm.subscription.disabled,
           vm.subscription.lastObservedAtMs,
-          vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertSeverity]),
+          vm.subscription.windows.map((w) => [w.id, w.usedPercent, w.resetPassed, w.isStale, w.alertState, w.alertSeverity]),
         ]
       : null,
-    lt: vm.lastTurn,
+    ag: vm.agenticActivity,
   });
 }
 

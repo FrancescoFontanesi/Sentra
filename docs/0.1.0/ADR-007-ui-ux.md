@@ -546,6 +546,8 @@ Per eliminare le ridondanze tra Sidebar e Dashboard Observatory, le due superfic
 
 ## 16. Sidebar a quattro sezioni (2026-11-29)
 
+> **Riferimento post-release (`v0.1.1`):** la sezione `04 / ATTENTION REQUIRED` e alcuni dettagli grafici/motion del presente paragrafo sono stati parzialmente superati da [PF-005](../0.1.1/PF-005-sidebar-visual-motion-refinement.md) e [PF-006](../0.1.1/PF-006-agentic-activity-contextual-alerting.md) (`04 / AGENTIC ACTIVITY` e alerting contestuale). Il testo storico sottostante resta preservato integralmente.
+
 La Sidebar risponde a una sola domanda: **quando intervenire?** Il perché e il dove restano alla Dashboard. Supera la parte Sidebar del §15 e il wireframe del §11.1.
 
 | Sezione | Domanda | Contenuto |

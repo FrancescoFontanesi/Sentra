@@ -376,21 +376,28 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
   assert.equal(agAlert?.turnPhase, 'completed');
   assert.equal(agAlert?.turnPhaseLabel, 'last completed turn');
 
-  // Sidebar focuses on operational monitoring: decimated series (<= 120 pts), Context Budget, burn rate, stale quota, last turn (zero Auditor/CacheRead bloat)
+  // Sidebar focuses on operational monitoring: context, burn rate, stale quota, agentic activity (zero ATTENTION REQUIRED / Auditor bloat)
   const sb = buildSidebarViewModel(obs, mon, 'claude', 40_000);
-  assert.ok(sb.series && sb.context && sb.burnRate && sb.subscription && sb.lastTurn && sb.identity);
+  assert.ok(sb.series && sb.context && sb.burnRate && sb.subscription && sb.agenticActivity && sb.identity);
   assert.equal(sb.series.rawPointCount, 0);
   assert.equal(sb.context.budgetTokens, 40_000);
   assert.equal(sb.context.budgetPercent, 112.5);
   assert.equal(sb.context.overBudget, true);
+  assert.equal(sb.context.pressureAlert?.state, 'not_evaluable');
+  assert.equal(sb.context.pressureAlert?.reason, 'context_window_unavailable');
   assert.equal(sb.burnRate.inputPerMin, 0);
   assert.equal(sb.burnRate.previous.inputPerMin, null);
   assert.equal(sb.subscription.freshness, 'stale');
   assert.equal(sb.subscription.windows[0]?.isStale, true);
-  assert.equal(sb.activeAlerts.length, 1);
-  assert.equal(sb.notEvaluableCount, 1);
-  assert.equal(sb.lastTurn.agenticAlertSeverity, 'warning');
-  assert.equal(sb.lastTurn.agenticTurnPhaseLabel, 'last completed turn');
+  assert.equal('activeAlerts' in sb, false);
+  assert.equal('notEvaluableCount' in sb, false);
+  assert.equal('lastTurn' in sb, false);
+  assert.equal(sb.agenticActivity.agenticIntensity?.state, 'active');
+  assert.equal(sb.agenticActivity.agenticIntensity?.severity, 'warning');
+  assert.equal(sb.agenticActivity.turnPhaseLabel, 'latest observed turn');
+  assert.equal(sb.agenticActivity.cacheReadTokens5m, null);
+  assert.equal(sb.agenticActivity.cacheReadSharePercent, null);
+  assert.equal(sb.agenticActivity.hasInputInWindow, false);
   assert.equal(sb.identity.workspaceMatch, 'unknown');
   assert.equal('auditStatus' in sb, false);
 
@@ -422,6 +429,124 @@ test('viewmodel projections distinguish zero, unavailable, partial, stale, Claud
   assert.equal(sbLong.series.compactions.length, 0);
   assert.equal(sbLong.series.points[0]?.totalInputTokens, 1_150);
   assert.equal(sbLong.series.points[99]?.index, 99);
+});
+
+test('PF-006: Agentic Activity and contextual alerting isolate Dashboard-only rules and distinguish zero vs absent vs not_evaluable', () => {
+  const nowMs = 1_700_000_000_000;
+  const base = createInitialProviderSnapshot('codex', nowMs);
+  const snap: ProviderObservatorySnapshot = {
+    ...base,
+    identity: { ...base.identity, status: 'active', sessionId: 'codex:s-pf006', nativeSessionId: 's-pf006' },
+    agentic: {
+      directInferenceCount: 34,
+      totalInferenceCount: 34,
+      userTurnCount: 2,
+      latestTurnId: 't-2',
+      latestTurnStatus: 'completed',
+      inferencesInLatestTurn: 34,
+      subagentCount: 0,
+      subagents: [],
+    },
+    context: {
+      series: [],
+      compactions: [],
+      currentContextTokens: 215_000,
+      isCurrentContextFromLatestInference: true,
+      contextWindowTokens: 256_000,
+      contextOccupancyPercent: 84.0,
+    },
+    burnRate: {
+      windowMinutes: 5,
+      evaluatedAtMs: nowMs,
+      scope: 'session_total',
+      inputTokensPerMin: 1_200_000,
+      cacheReadTokensPerMin: 1_020_000,
+      inferencesPerMin: 6,
+      inferencesInWindow: 30,
+      windowCoverage: 'full',
+      missingTimestampCount: 0,
+      previousWindow: { inputTokensPerMin: 200_000, inferencesPerMin: 2, inferencesInWindow: 10, windowCoverage: 'full' },
+    },
+    subscription: {
+      provider: 'codex',
+      scope: 'provider_account',
+      freshness: 'observed',
+      categories: [
+        {
+          categoryKey: 'codex',
+          windows: [
+            { windowId: '5h', usedPercent: 96, remainingPercent: 4, windowMinutes: 300, lastObservedAtMs: nowMs - 10_000, ageMs: 10_000, resetPassedWithoutNewObservation: false },
+            { windowId: '7d', usedPercent: 82, remainingPercent: 18, windowMinutes: 10080, lastObservedAtMs: nowMs - 10_000, ageMs: 10_000, resetPassedWithoutNewObservation: false },
+          ],
+          recentTrend: [],
+        },
+      ],
+    },
+  };
+
+  const alerts: PreventiveAlert[] = [
+    { id: 'c:cp', ruleId: 'context_pressure', provider: 'codex', scope: 'session', state: 'resolved', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'complete' }, summary: 'Below threshold' },
+    { id: 'c:cg', ruleId: 'context_growth', provider: 'codex', scope: 'session', state: 'active', severity: 'critical', observedValue: 90_000, threshold: 80_000, unit: 'tokens', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'complete' }, summary: 'Fast growth' },
+    { id: 'c:ca', ruleId: 'consumption_acceleration', provider: 'codex', scope: 'session', state: 'active', severity: 'critical', observedValue: 6.0, threshold: 4.0, unit: 'ratio', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'full' }, summary: 'Rate spike' },
+    { id: 'c:ai', ruleId: 'agentic_intensity', provider: 'codex', scope: 'session', state: 'active', severity: 'warning', observedValue: 34, threshold: 30, unit: 'inferences', updatedAtMs: nowMs, evidence: { turnPhase: 'completed' }, coverage: { evaluable: true, status: 'complete' }, summary: '34 inf in last completed turn' },
+    { id: 'c:rcp', ruleId: 'repeated_context_processing', provider: 'codex', scope: 'session', state: 'active', severity: 'critical', observedValue: 5_100_000, threshold: 5_000_000, unit: 'tokens', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'full' }, summary: '5.1M cache read' },
+    { id: 'c:q5', ruleId: 'quota_pressure', provider: 'codex', scope: 'account', quotaCategory: 'codex', quotaWindowId: '5h', state: 'active', severity: 'critical', observedValue: 96, threshold: 95, unit: 'percent', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'observed' }, summary: '5h at 96%' },
+    { id: 'c:q7', ruleId: 'quota_pressure', provider: 'codex', scope: 'account', quotaCategory: 'codex', quotaWindowId: '7d', state: 'active', severity: 'warning', observedValue: 82, threshold: 80, unit: 'percent', updatedAtMs: nowMs, evidence: {}, coverage: { evaluable: true, status: 'observed' }, summary: '7d at 82%' },
+  ];
+
+  const obs = makeObsSnapshot(snap, undefined, nowMs, undefined, ['codex']);
+  const mon = makeMonSnapshot(alerts, [], nowMs);
+  const sb = buildSidebarViewModel(obs, mon, 'codex', 256_000);
+  const dash = buildDashboardViewModel(obs, mon, 'codex', 'observatory', { status: 'idle' }, 256_000);
+  const bar = buildStatusBarState(obs, mon);
+
+  // context_growth does NOT bleed into context.pressureAlert (stays resolved!)
+  assert.equal(sb.context?.pressureAlert?.state, 'resolved');
+  assert.equal(sb.context?.pressureAlert?.severity, undefined);
+  // consumption_acceleration does NOT bleed into burnRate, while ratio stays intact
+  assert.equal(sb.burnRate?.ratio, 6);
+  assert.equal('alertSeverity' in (sb.burnRate ?? {}), false);
+  // quota_pressure attached per window
+  assert.equal(sb.subscription?.windows[0]?.alertSeverity, 'critical');
+  assert.equal(sb.subscription?.windows[1]?.alertSeverity, 'warning');
+  // agenticActivity canonical 5m volume, share, and both rules
+  assert.equal(sb.agenticActivity?.inferencesInCurrentTurn, 34);
+  assert.equal(sb.agenticActivity?.turnPhase, 'completed');
+  assert.equal(sb.agenticActivity?.cacheReadTokens5m, 5_100_000);
+  assert.equal(sb.agenticActivity?.cacheReadSharePercent, 85);
+  assert.equal(sb.agenticActivity?.agenticIntensity?.severity, 'warning');
+  assert.equal(sb.agenticActivity?.repeatedContext?.severity, 'critical');
+  // Dashboard ledger and Status Bar retain ALL rules intact
+  assert.equal(dash.alerts.length, 7);
+  assert.ok(bar.text.includes('4 CRIT'));
+  assert.ok(bar.text.includes('2'));
+
+  // Observed zero vs no-input share vs unavailable
+  const idleZero: ProviderObservatorySnapshot = {
+    ...snap,
+    agentic: { ...snap.agentic, latestTurnStatus: 'started', inferencesInLatestTurn: 0 },
+    burnRate: { ...snap.burnRate, inputTokensPerMin: 0, cacheReadTokensPerMin: 0, inferencesPerMin: 0, inferencesInWindow: 0 },
+  };
+  const sbZero = buildSidebarViewModel(makeObsSnapshot(idleZero, undefined, nowMs, undefined, ['codex']), makeMonSnapshot([], [], nowMs), 'codex');
+  assert.equal(sbZero.agenticActivity?.inferencesInCurrentTurn, 0);
+  assert.equal(sbZero.agenticActivity?.cacheReadTokens5m, 0);
+  assert.equal(sbZero.agenticActivity?.cacheReadSharePercent, null);
+  assert.equal(sbZero.agenticActivity?.hasInputInWindow, false);
+
+  // Active traffic with 0% cache read -> observed 0% share (NOT null)
+  const zeroCacheActive: ProviderObservatorySnapshot = {
+    ...snap,
+    burnRate: { ...snap.burnRate, inputTokensPerMin: 100_000, cacheReadTokensPerMin: 0 },
+  };
+  const sbZeroShare = buildSidebarViewModel(makeObsSnapshot(zeroCacheActive, undefined, nowMs, undefined, ['codex']), makeMonSnapshot([], [], nowMs), 'codex');
+  assert.equal(sbZeroShare.agenticActivity?.cacheReadTokens5m, 0);
+  assert.equal(sbZeroShare.agenticActivity?.cacheReadSharePercent, 0);
+  assert.equal(sbZeroShare.agenticActivity?.hasInputInWindow, true);
+
+  // Signature changes when agenticActivity or pressureAlert changes
+  const sig1 = sidebarViewModelSignature(sb);
+  const sig2 = sidebarViewModelSignature(sbZero);
+  assert.notEqual(sig1, sig2);
 });
 
 test('buildStatusBarState aggregates both providers, prioritizes Critical, and never marks partial/not-evaluable as nominal', () => {
