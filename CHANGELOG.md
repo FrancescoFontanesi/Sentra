@@ -5,7 +5,10 @@ All notable changes to **Sentra** are documented in this file.
 ## [0.1.1] - 2026-12-03
 
 ### Added
-- **Agentic Activity & Contextual Alerting (`PF-006`):** Replaced `04 / ATTENTION REQUIRED` in the Sidebar with `04 / AGENTIC ACTIVITY` (2-column KPI grid for `INFERENCES / TURN` and `CACHE READ / 5M`, borderless linear `CACHE READ SHARE` indicator, and inline contextual alerts), while distributing `context_pressure` and `quota_pressure` directly onto their source sections (`01 / CONTEXT` and `03 / SUBSCRIPTION QUOTA`). Dashboard Preventive Rules Ledger and Status Bar remain unchanged.
+- **Agentic Activity & Contextual Alerting (`PF-006`):** Replaced `04 / ATTENTION REQUIRED` in the Sidebar with `04 / AGENTIC ACTIVITY` (2-column KPI grid for `INFERENCES / TURN` and `CACHE READ / 5M`, borderless linear `CACHE READ SHARE` indicator, inline contextual alerts, and an explicit reload notice if host/webview payloads skew after an in-place same-version `.vsix` update), while distributing `context_pressure` and `quota_pressure` directly onto their source sections (`01 / CONTEXT` and `03 / SUBSCRIPTION QUOTA`). Dashboard Preventive Rules Ledger remains intact.
+
+### Removed
+- **Status Bar (`PF-006` post-release correction):** Removed the VS Code Status Bar item (`SENTRA · ...`) and its tooltip completely; preventive alerts are surfaced contextually in the Sidebar (including the cross-provider indicator in the Swiss Index) and in full in the Dashboard Preventive Rules Ledger.
 - **Manual Context Capacity (`PF-004`):** Added per-provider settings `sentra.contextCapacity.codex`, `sentra.contextCapacity.claude`, and `sentra.contextCapacity.antigravity` (`integer | null`, range `1000`–`10000000`, default `null`) with live in-memory updates.
 - **Tracked Session Identity in Sidebar (`PF-002`):** Restored a compact two-row session identity block in the Sidebar HUD displaying workspace/project, session status, current model, short session ID, and `OTHER WS` / `HIST` indicators.
 

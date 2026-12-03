@@ -19,19 +19,13 @@ import {
   buildAuditSummaryViewModel,
   buildDashboardViewModel,
   buildSidebarViewModel,
-  buildStatusBarState,
   dashboardViewModelSignature,
   sidebarViewModelSignature,
-  type StatusBarState,
 } from './viewmodel.js';
 
 export interface WebviewSink {
   readonly visible: boolean;
   postMessage(message: HostToWebviewMessage): PromiseLike<boolean> | void;
-}
-
-export interface StatusBarSink {
-  apply(state: StatusBarState): void;
 }
 
 export interface UiCoreDeps {
@@ -44,7 +38,6 @@ export interface UiCoreDeps {
   openFormattedReport: (content: string, format: 'markdown' | 'json') => Promise<void>;
   openDashboardSurface: (view?: DashboardViewId) => void;
   openSettings?: () => void;
-  statusBar: StatusBarSink;
   getWorkspacePath: () => string | undefined;
   getContextBudgetTokens?: (provider: UiProviderId) => number | null;
   promptContextBudget?: (provider: UiProviderId) => Promise<void> | void;
@@ -85,7 +78,6 @@ export class SentraUiCore {
     });
 
     this.reconcileSelectedProvider();
-    this.syncStatusBar();
   }
 
   getDetectedProviders(): readonly UiProviderId[] {
@@ -341,18 +333,8 @@ export class SentraUiCore {
 
   private onBackendUpdate(): void {
     this.reconcileSelectedProvider();
-    this.syncStatusBar();
     this.pushSidebar();
     this.pushDashboard();
-  }
-
-  private syncStatusBar(): void {
-    if (this.disposed) return;
-    const state = buildStatusBarState(
-      this.deps.observatory.getSnapshot(),
-      this.deps.monitor.getSnapshot()
-    );
-    this.deps.statusBar.apply(state);
   }
 
   private pushSidebar(): void {

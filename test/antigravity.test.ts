@@ -24,7 +24,7 @@ import {
   setAntigravitySqliteLoader,
 } from '../src/providers/antigravity/sqlite-reader.js';
 import { parseWebviewMessage } from '../src/ui/protocol.js';
-import { buildSidebarViewModel, buildStatusBarState } from '../src/ui/viewmodel.js';
+import { buildSidebarViewModel } from '../src/ui/viewmodel.js';
 
 const FAKE_AGY = path.resolve(process.cwd(), 'test', 'fixtures', 'fake-agy.mjs');
 const UUID_A = '11111111-1111-4111-8111-111111111111';
@@ -371,7 +371,7 @@ test('Antigravity Subscription Quota CLI: version gate, groups, env sanitization
   assert.equal(parseAntigravityQuotaPayload('bad'), null);
 });
 
-test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Antigravity with quota groups & OQ1', async () => {
+test('UsageObservatory + PreventiveMonitor + ViewModel integrate Antigravity with quota groups & OQ1', async () => {
   const tmp = mkTempDir('sentra-agy-obs-');
   const agyDir = path.join(tmp, 'antigravity');
   try {
@@ -427,7 +427,7 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
     assert.equal(obs.getProviderSnapshot('antigravity').context.contextWindowTokens, undefined);
     assert.equal(mon.getProviderSnapshot('antigravity').alerts.find((a) => a.ruleId === 'context_pressure')?.state, 'not_evaluable');
 
-    // ViewModel & Context Budget (uncapped) + 3-provider StatusBar + Protocol
+    // ViewModel & Context Budget (uncapped) + Protocol
     const sbVm = buildSidebarViewModel(snap, monSnap, 'antigravity', 100_000);
     assert.ok(sbVm.context && sbVm.subscription);
     assert.equal(sbVm.context.budget.enabled, true);
@@ -436,8 +436,6 @@ test('UsageObservatory + PreventiveMonitor + ViewModel + StatusBar integrate Ant
     assert.ok(sbVm.subscription.windows.some((w) => w.label.includes('Gemini Models') && w.label.includes('5H')));
     assert.ok(sbVm.subscription.windows.some((w) => w.label.includes('Claude and GPT models')));
 
-    const bar = buildStatusBarState(snap, monSnap);
-    assert.ok(bar.tooltip.includes('AGY:'));
     assert.deepEqual(parseWebviewMessage({ type: 'selectProvider', provider: 'antigravity' }), {
       type: 'selectProvider',
       provider: 'antigravity',

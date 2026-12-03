@@ -62,7 +62,7 @@ function isObservatoryInitializing(obs: ObservatorySnapshot): boolean {
 const RULE_LABELS: Record<string, string> = {
   context_pressure: 'Context window nearly full',
   context_growth: 'Context growing quickly',
-  repeated_context_processing: 'Large context processed repeatedly',
+  repeated_context_processing: 'Repeated context processing',
   agentic_intensity: 'High inference count',
   consumption_acceleration: 'Processing rate accelerating',
   quota_pressure: 'Quota running low',
@@ -879,125 +879,6 @@ export function buildAuditSummaryViewModel(report: HarnessAuditReport, durationM
     providersAudited: [...report.scopeSummary.providers],
     sections,
   };
-}
-
-export interface StatusBarState {
-  text: string;
-  tooltip: string;
-  isCritical: boolean;
-}
-
-/**
- * Aggregates preventive alerts across BOTH providers (`codex` & `claude`) regardless of active UI provider.
- * Strictly distinguishes init, unavailable, error, idle/no-session, partial/not-evaluable, and 0-active evaluable.
- * Never claims unverified runtime activity and never uses color for warnings.
- */
-export function buildStatusBarState(obs: ObservatorySnapshot, mon: MonitoringSnapshot): StatusBarState {
-  if (isObservatoryInitializing(obs)) {
-    return {
-      text: 'SENTRA · INIT',
-      tooltip: 'Sentra — Initializing local provider discovery (Click to open Sidebar)',
-      isCritical: false,
-    };
-  }
-
-  const providers: readonly UiProviderId[] = obs.detectedProviders;
-  if (providers.length === 0) {
-    return {
-      text: 'SENTRA · — NO PROVIDERS',
-      tooltip: 'Sentra — No supported AI providers detected on this machine (Click to open Sidebar)',
-      isCritical: false,
-    };
-  }
-
-  let totalCrit = 0;
-  let totalWarn = 0;
-  let totalNotEval = 0;
-  let totalEvaluable = 0;
-  let anyInit = false;
-  let allInit = true;
-  let anyError = false;
-  let allUnavailable = true;
-  let allNoSessionOrUnavailable = true;
-  let anyPartialCoverage = false;
-
-  const tooltipLines: string[] = ['Sentra — Preventive Monitoring (Click to open Sidebar)'];
-
-  for (const p of providers) {
-    const ps = obs.providers[p];
-    const pm = mon.providers[p];
-    const meta = PROVIDER_META[p];
-    const st = STATUS_DISPLAY[ps.identity.status];
-
-    if (ps.identity.status === 'initializing') anyInit = true;
-    else allInit = false;
-    if (ps.identity.status === 'error') anyError = true;
-    if (ps.identity.status !== 'unavailable') allUnavailable = false;
-    if (ps.identity.status !== 'unavailable' && ps.identity.status !== 'no_session') {
-      allNoSessionOrUnavailable = false;
-    }
-    if (ps.coverage.level === 'partial' || ps.coverage.level === 'snapshot_only') {
-      anyPartialCoverage = true;
-    }
-
-    let pCrit = 0;
-    let pWarn = 0;
-    const activeNotes: string[] = [];
-    for (const a of pm.alerts) {
-      if (a.state === 'active') {
-        totalEvaluable += 1;
-        if (a.severity === 'critical') {
-          totalCrit += 1;
-          pCrit += 1;
-          activeNotes.push(`× CRIT ${a.ruleId}`);
-        } else if (a.severity === 'warning') {
-          totalWarn += 1;
-          pWarn += 1;
-          const phase = a.ruleId === 'agentic_intensity' && a.evidence.turnPhase ? ` [${String(a.evidence.turnPhase)}]` : '';
-          activeNotes.push(`▲ WARN ${a.ruleId}${phase}`);
-        }
-      } else if (a.state === 'resolved') {
-        totalEvaluable += 1;
-      } else {
-        totalNotEval += 1;
-      }
-    }
-
-    const alertText =
-      activeNotes.length > 0
-        ? activeNotes.join(', ')
-        : pCrit === 0 && pWarn === 0
-          ? '0 active alerts'
-          : '';
-    tooltipLines.push(
-      `${meta.short}: ${st.code} (${ps.coverage.level}) · ${alertText}`
-    );
-  }
-
-  let text: string;
-  let isCritical = false;
-
-  if (totalCrit > 0) {
-    isCritical = true;
-    text = totalWarn > 0 ? `SENTRA · × ${totalCrit} CRIT ▲ ${totalWarn}` : `SENTRA · × ${totalCrit} CRIT`;
-  } else if (totalWarn > 0) {
-    text = `SENTRA · ▲ ${totalWarn} WARN`;
-  } else if (allInit || (anyInit && allNoSessionOrUnavailable)) {
-    text = 'SENTRA · INIT';
-  } else if (anyError) {
-    text = 'SENTRA · × ERR';
-  } else if (allUnavailable) {
-    text = 'SENTRA · — UNAVAIL';
-  } else if (allNoSessionOrUnavailable) {
-    text = 'SENTRA · ○ NO SESS';
-  } else if (anyPartialCoverage || totalNotEval > 0 || totalEvaluable === 0) {
-    // Never represent incomplete coverage or non-evaluable rules as verified nominal state.
-    text = 'SENTRA · □ 0 ACT (PARTIAL)';
-  } else {
-    text = 'SENTRA · ■ 0 ALERTS';
-  }
-
-  return { text, tooltip: tooltipLines.join('\n'), isCritical };
 }
 
 /** Compact signature for Sidebar IPC deduplication (ignores pure wall-clock `updatedAtMs`/`ageMs`). */

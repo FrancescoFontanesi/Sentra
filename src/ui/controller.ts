@@ -1,4 +1,4 @@
-// Thin VS Code integration shell wiring `SentraUiCore` to StatusBar, Sidebar WebviewView, and singleton Dashboard WebviewPanel.
+// Thin VS Code integration shell wiring `SentraUiCore` to Sidebar WebviewView and singleton Dashboard WebviewPanel.
 
 import * as vscode from 'vscode';
 import { normalizeContextCapacity } from '../observatory/metrics';
@@ -7,7 +7,7 @@ import type { AuditOptions, HarnessAuditReport } from '../auditor/types.js';
 import type { MonitoringListener } from '../monitoring/monitoring.js';
 import type { MonitoringSnapshot } from '../monitoring/rules.js';
 import type { ObservatoryHandle } from '../observatory/observatory.js';
-import { SentraUiCore, type StatusBarSink, type WebviewSink } from './core.js';
+import { SentraUiCore, type WebviewSink } from './core.js';
 import { createNonce, renderWebviewHtml } from './html.js';
 import type { DashboardViewId, UiProviderId, UiSurface } from './protocol.js';
 
@@ -16,7 +16,6 @@ export const DASHBOARD_VIEW_TYPE = 'sentra.dashboardPanel';
 
 export class SentraUiController implements vscode.Disposable {
   private readonly core: SentraUiCore;
-  private readonly statusBarItem: vscode.StatusBarItem;
   private readonly disposables: vscode.Disposable[] = [];
   private dashboardPanel: vscode.WebviewPanel | undefined;
 
@@ -32,24 +31,6 @@ export class SentraUiController implements vscode.Disposable {
       getWorkspacePath: () => string | undefined;
     }
   ) {
-    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    this.statusBarItem.command = 'workbench.view.extension.sentra';
-    this.statusBarItem.name = 'Sentra Telemetry';
-    this.statusBarItem.show();
-
-    const statusBarSink: StatusBarSink = {
-      apply: (state) => {
-        this.statusBarItem.text = state.text;
-        this.statusBarItem.tooltip = state.tooltip;
-        this.statusBarItem.backgroundColor = state.isCritical
-          ? new vscode.ThemeColor('statusBarItem.errorBackground')
-          : undefined;
-        this.statusBarItem.color = state.isCritical
-          ? new vscode.ThemeColor('statusBarItem.errorForeground')
-          : undefined;
-      },
-    };
-
     const PROVIDER_LABELS: Record<UiProviderId, string> = {
       codex: 'Codex',
       claude: 'Claude Code',
@@ -134,7 +115,6 @@ export class SentraUiController implements vscode.Disposable {
       openSettings: () => {
         void vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.context.extension.id}`);
       },
-      statusBar: statusBarSink,
       getWorkspacePath: deps.getWorkspacePath,
       getContextBudgetTokens: readBudget,
       promptContextBudget: promptBudget,
@@ -168,7 +148,6 @@ export class SentraUiController implements vscode.Disposable {
     };
 
     this.disposables.push(
-      this.statusBarItem,
       vscode.workspace.onDidChangeConfiguration((ev) => {
         if (ev.affectsConfiguration('sentra.contextBudget')) {
           this.core.onConfigChanged();

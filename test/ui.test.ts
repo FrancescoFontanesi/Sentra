@@ -11,17 +11,15 @@ import {
   type ObservatorySnapshot,
   type ProviderObservatorySnapshot,
 } from '../src/observatory/metrics.js';
-import { SentraUiCore, type StatusBarSink, type WebviewSink } from '../src/ui/core.js';
+import { SentraUiCore, type WebviewSink } from '../src/ui/core.js';
 import { buildContentSecurityPolicy, createNonce, renderWebviewHtml } from '../src/ui/html.js';
 import { parseWebviewMessage, stepContextBudget, type HostToWebviewMessage } from '../src/ui/protocol.js';
 import {
   buildAuditSummaryViewModel,
   buildDashboardViewModel,
   buildSidebarViewModel,
-  buildStatusBarState,
   downsampleContextSeries,
   sidebarViewModelSignature,
-  type StatusBarState,
 } from '../src/ui/viewmodel.js';
 
 function makeObsSnapshot(
@@ -498,7 +496,6 @@ test('PF-006: Agentic Activity and contextual alerting isolate Dashboard-only ru
   const mon = makeMonSnapshot(alerts, [], nowMs);
   const sb = buildSidebarViewModel(obs, mon, 'codex', 256_000);
   const dash = buildDashboardViewModel(obs, mon, 'codex', 'observatory', { status: 'idle' }, 256_000);
-  const bar = buildStatusBarState(obs, mon);
 
   // context_growth does NOT bleed into context.pressureAlert (stays resolved!)
   assert.equal(sb.context?.pressureAlert?.state, 'resolved');
@@ -516,10 +513,8 @@ test('PF-006: Agentic Activity and contextual alerting isolate Dashboard-only ru
   assert.equal(sb.agenticActivity?.cacheReadSharePercent, 85);
   assert.equal(sb.agenticActivity?.agenticIntensity?.severity, 'warning');
   assert.equal(sb.agenticActivity?.repeatedContext?.severity, 'critical');
-  // Dashboard ledger and Status Bar retain ALL rules intact
+  // Dashboard ledger retains ALL rules intact
   assert.equal(dash.alerts.length, 7);
-  assert.ok(bar.text.includes('4 CRIT'));
-  assert.ok(bar.text.includes('2'));
 
   // Observed zero vs no-input share vs unavailable
   const idleZero: ProviderObservatorySnapshot = {
@@ -547,89 +542,6 @@ test('PF-006: Agentic Activity and contextual alerting isolate Dashboard-only ru
   const sig1 = sidebarViewModelSignature(sb);
   const sig2 = sidebarViewModelSignature(sbZero);
   assert.notEqual(sig1, sig2);
-});
-
-test('buildStatusBarState aggregates both providers, prioritizes Critical, and never marks partial/not-evaluable as nominal', () => {
-  const nowMs = 1_700_000_000_000;
-  // 1. Initializing
-  assert.equal(buildStatusBarState(makeObsSnapshot(), makeMonSnapshot()).text, 'SENTRA · INIT');
-
-  // 2. Partial coverage + 0 active alerts -> NEVER reports verified nominal
-  const codexPartial = createInitialProviderSnapshot('codex', nowMs);
-  codexPartial.identity.status = 'recent';
-  codexPartial.coverage.level = 'partial';
-  const claudeUnavailable = createInitialProviderSnapshot('claude', nowMs);
-  claudeUnavailable.identity.status = 'unavailable';
-  const sbPartial = buildStatusBarState(
-    makeObsSnapshot(codexPartial, claudeUnavailable, nowMs),
-    makeMonSnapshot(
-      [
-        {
-          id: 'c:1',
-          ruleId: 'context_pressure',
-          provider: 'codex',
-          scope: 'session',
-          state: 'resolved',
-          updatedAtMs: nowMs,
-          evidence: {},
-          coverage: { evaluable: true, status: 'partial' },
-          summary: 'ok',
-        },
-      ],
-      [],
-      nowMs
-    )
-  );
-  assert.equal(sbPartial.isCritical, false);
-  assert.equal(sbPartial.text, 'SENTRA · □ 0 ACT (PARTIAL)');
-
-  // 3. Warning on Claude + Critical on Codex -> Critical priority with isCritical=true
-  const critAlert: PreventiveAlert = {
-    id: 'codex:session:context_pressure',
-    ruleId: 'context_pressure',
-    provider: 'codex',
-    scope: 'session',
-    state: 'active',
-    severity: 'critical',
-    observedValue: 93,
-    threshold: 90,
-    unit: 'percent',
-    updatedAtMs: nowMs,
-    evidence: {},
-    coverage: { evaluable: true, status: 'complete' },
-    summary: 'high',
-  };
-  const warnAlert: PreventiveAlert = {
-    id: 'claude:session:agentic_intensity',
-    ruleId: 'agentic_intensity',
-    provider: 'claude',
-    scope: 'session',
-    state: 'active',
-    severity: 'warning',
-    observedValue: 35,
-    threshold: 30,
-    unit: 'inferences',
-    updatedAtMs: nowMs,
-    evidence: { turnPhase: 'completed' },
-    coverage: { evaluable: true, status: 'partial' },
-    summary: 'warn',
-  };
-  const claudeActive = createInitialProviderSnapshot('claude', nowMs);
-  claudeActive.identity.status = 'recent';
-  const sbCrit = buildStatusBarState(
-    makeObsSnapshot(codexPartial, claudeActive, nowMs, undefined, ['codex', 'claude']),
-    makeMonSnapshot([critAlert], [warnAlert], nowMs)
-  );
-  assert.equal(sbCrit.isCritical, true);
-  assert.equal(sbCrit.text, 'SENTRA · × 1 CRIT ▲ 1');
-
-  // 4. Warning only -> monochrome (isCritical=false)
-  const sbWarn = buildStatusBarState(
-    makeObsSnapshot(codexPartial, claudeActive, nowMs, undefined, ['codex', 'claude']),
-    makeMonSnapshot([], [warnAlert], nowMs)
-  );
-  assert.equal(sbWarn.isCritical, false);
-  assert.equal(sbWarn.text, 'SENTRA · ▲ 1 WARN');
 });
 
 test('downsampleContextSeries handles 6,500+ points deterministically while preserving peaks, compactions, model changes, and discontinuities', () => {
@@ -699,7 +611,6 @@ test('SentraUiCore synchronizes provider, suppresses hidden updates, rehydrates 
   let auditCalls = 0;
   let resolveAudit: ((r: HarnessAuditReport) => void) | undefined;
   const openedReports: Array<{ format: string; len: number }> = [];
-  let lastStatusBar: StatusBarState | undefined;
 
   let clock = 1_700_000_000_000;
   const core = new SentraUiCore({
@@ -728,11 +639,6 @@ test('SentraUiCore synchronizes provider, suppresses hidden updates, rehydrates 
       openedReports.push({ format, len: content.length });
     },
     openDashboardSurface: () => {},
-    statusBar: {
-      apply: (s) => {
-        lastStatusBar = s;
-      },
-    },
     getWorkspacePath: () => workspace,
     nowMs: () => clock,
   });
@@ -741,7 +647,6 @@ test('SentraUiCore synchronizes provider, suppresses hidden updates, rehydrates 
   assert.equal(core.getSelectedProvider(), 'codex');
   assert.equal(auditCalls, 0);
   assert.equal(core.getAuditState().status, 'idle');
-  assert.equal(lastStatusBar?.text, 'SENTRA · INIT');
 
   // Attach visible Sidebar & hidden Dashboard
   let sbVisible = true;
@@ -993,7 +898,6 @@ test('SentraUiCore manages independent per-provider Context Budgets and updates 
     runAudit: async () => makeFakeAuditReport(),
     openFormattedReport: async () => {},
     openDashboardSurface: () => {},
-    statusBar: { apply: () => {} },
     getWorkspacePath: () => 'f:\\Sentra',
     getContextBudgetTokens: (p) => budgets[p],
     promptContextBudget: (p) => {
@@ -1178,7 +1082,6 @@ test('SentraUiCore applies independent per-provider Context Budgets and updates 
     runAudit: async () => makeFakeAuditReport(),
     openFormattedReport: async () => {},
     openDashboardSurface: () => {},
-    statusBar: { apply: () => {} },
     getWorkspacePath: () => 'f:\\Sentra',
     getContextBudgetTokens: (p) => budgets[p],
     promptContextBudget: (p) => {
@@ -1268,7 +1171,6 @@ test('setContextBudget pins writes to explicit provider and rejects malformed pr
     runAudit: async () => makeFakeAuditReport(),
     openFormattedReport: async () => {},
     openDashboardSurface: () => {},
-    statusBar: { apply: () => {} },
     getWorkspacePath: () => 'f:\\Sentra',
     setContextBudget: async (provider, tokens) => {
       written.push({ provider, tokens });
@@ -1314,7 +1216,7 @@ test('buildSidebarViewModel caches tail series by reference and budget cache sta
   }
 });
 
-test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coherently across 0, 1, 2, and 3 detected providers while preserving personal budgets', async () => {
+test('PF-001: SentraUiCore, ViewModels, and Auditor scope adapt coherently across 0, 1, 2, and 3 detected providers while preserving personal budgets', async () => {
   const nowMs = 1_700_000_000_000;
   const mkNominal = (p: 'codex' | 'claude' | 'antigravity') => {
     const s = createInitialProviderSnapshot(p, nowMs);
@@ -1349,7 +1251,6 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
   let obsSnap = makeObsSnapshot(mkUnavail('codex'), mkUnavail('claude'), nowMs, mkUnavail('antigravity'), []);
   let monSnap = makeMonSnapshot([], [], nowMs, []);
   const obsListeners = new Set<() => void>();
-  let lastStatusBar: StatusBarState | undefined;
   const auditedScopes: Array<Array<'codex' | 'claude' | 'antigravity'> | undefined> = [];
   const budgets: Record<'codex' | 'claude' | 'antigravity', number | null> = {
     codex: 120_000,
@@ -1377,7 +1278,6 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
     },
     openFormattedReport: async () => {},
     openDashboardSurface: () => {},
-    statusBar: { apply: (s) => { lastStatusBar = s; } },
     getWorkspacePath: () => 'f:\\Sentra',
     getContextBudgetTokens: (p) => budgets[p],
     nowMs: () => nowMs,
@@ -1387,9 +1287,8 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
   core.attachSidebar({ visible: true, postMessage: (m) => { sbMsgs.push(m); } });
   await core.handleRawMessage({ type: 'ready', surface: 'sidebar' }, 'sidebar');
 
-  // 0 providers: selectedProvider is null, StatusBar reports NO PROVIDERS, selectProvider ignored, triggerAudit no-ops.
+  // 0 providers: selectedProvider is null, selectProvider ignored, triggerAudit no-ops.
   assert.equal(core.getSelectedProvider(), null);
-  assert.equal(lastStatusBar?.text, 'SENTRA · — NO PROVIDERS');
   const m0 = sbMsgs.at(-1);
   assert.equal(m0?.type, 'sidebarState');
   if (m0?.type === 'sidebarState') {
@@ -1403,14 +1302,11 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
   assert.equal(await core.triggerAudit(), undefined);
   assert.equal(auditedScopes.length, 0);
 
-  // 1 provider (Claude only): auto-selected, otherProviderAlerts is null, StatusBar nominal (no PARTIAL from absent Codex/AGY), audit scoped to ['claude'].
+  // 1 provider (Claude only): auto-selected, otherProviderAlerts is null, audit scoped to ['claude'].
   obsSnap = makeObsSnapshot(mkUnavail('codex'), mkNominal('claude'), nowMs, mkUnavail('antigravity'), ['claude']);
   monSnap = makeMonSnapshot([], [resolvedAlert('claude')], nowMs, []);
   for (const fn of obsListeners) fn();
   assert.equal(core.getSelectedProvider(), 'claude');
-  assert.equal(lastStatusBar?.text, 'SENTRA · ■ 0 ALERTS');
-  assert.equal(lastStatusBar?.tooltip.includes('CDX:'), false);
-  assert.equal(lastStatusBar?.tooltip.includes('CLD:'), true);
   const m1 = sbMsgs.at(-1);
   if (m1?.type === 'sidebarState') {
     assert.deepEqual(m1.payload.detectedProviders, ['claude']);
@@ -1454,7 +1350,6 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
 
   // Partial startup init (codex already unavailable while claude/antigravity still initializing) MUST stay INIT, never flash NO PROVIDERS.
   const partialInitObs = makeObsSnapshot(mkUnavail('codex'), undefined, nowMs, undefined, []);
-  assert.equal(buildStatusBarState(partialInitObs, monSnap).text, 'SENTRA · INIT');
   assert.equal(buildSidebarViewModel(partialInitObs, monSnap, null).initializing, true);
 
   // Mid-audit provider removal discards stale completion and resets auditState to idle.
@@ -1466,7 +1361,6 @@ test('PF-001: SentraUiCore, StatusBar, ViewModels, and Auditor scope adapt coher
     runAudit: () => new Promise<HarnessAuditReport>((r) => { resolveMidAudit = r; }),
     openFormattedReport: async () => {},
     openDashboardSurface: () => {},
-    statusBar: { apply: () => {} },
     getWorkspacePath: () => 'f:\\Sentra',
     nowMs: () => nowMs,
   });

@@ -740,13 +740,34 @@ export class SidebarView {
 
   private updateAgentic(vm: SidebarViewModel): void {
     const ag = vm.agenticActivity;
-    if (!ag) return;
-
     const hasInspectableSession =
       vm.identity !== null &&
       vm.identity.status !== 'no_session' &&
       vm.identity.status !== 'unavailable' &&
       vm.identity.status !== 'initializing';
+
+    if (!ag) {
+      // Happens only on host/webview version skew (e.g. in-place same-version VSIX install without window reload).
+      this.turnKeyEl.textContent = 'Inferences / turn';
+      this.turnValEl.textContent = '—';
+      this.turnValEl.className = 'sb-agentic__num is-dim';
+      this.cacheValEl.textContent = '—';
+      this.cacheValEl.className = 'sb-agentic__num is-dim';
+      this.shareValEl.textContent = '—';
+      this.shareValEl.className = 'sb-kv__v is-dim';
+      this.shareFill.style.width = '0%';
+      this.shareBar.classList.remove('is-crit');
+      this.shareBar.classList.add('is-empty');
+      this.agenticAside.className = 'sb-aside is-warn';
+      this.agenticAside.textContent = 'Reload window';
+      this.agenticAside.title = 'Extension host payload is out of date — reload VS Code window to sync Agentic Activity.';
+      this.agenticAlertEl.hidden = false;
+      this.agenticAlertEl.className = 'sb-agentic__alert';
+      this.agenticAlertEl.textContent = '▲ Reload VS Code window to finish updating Sentra';
+      this.agenticAlertEl.title = this.agenticAside.title;
+      this.agenticFoot.hidden = !hasInspectableSession;
+      return;
+    }
 
     // 1. Inferences / turn + agentic_intensity
     const agRule = ag.agenticIntensity;

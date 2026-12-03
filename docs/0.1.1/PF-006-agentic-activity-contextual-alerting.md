@@ -132,3 +132,33 @@ Eseguiti render headless Chrome reali su bundle compilati (`out/webview/webview/
 2. **Stato `latestTurnStatus` su Claude Code e Antigravity:** poiché questi provider non emettono un evento esplicito di chiusura turno, `turnPhase` resta `latest_observed` e la label mostra `Inferences / current turn` con nota esplicita nel tooltip.
 3. **Viewport molto compatti (`fit >= 3`):** come per i meter di quota, a partire da `fit=3` la barra lineare di `Cache read share` viene nascosta mantenendo sempre visibile la percentuale numerica; a `280px` di larghezza gli aside di sezione lunghi vengono troncati con ellissi (`title` completo al passaggio del puntatore).
 4. **Screenshot pubblici (`docs/images/01-sidebar-*.png`):** non aggiornati in questo step; saranno rigenerati congiuntamente alla chiusura/rilascio se richiesto.
+
+---
+
+## 7. Post-release Correction
+
+- **Baseline:** commit pubblicato `aafcf2d` (`v0.1.1`)
+- **Data:** 2026-12-03
+- **Stato:** Closed
+
+### Finding 1 — Agentic Activity (`— / — / —` su sessione Claude Code attiva)
+
+**Analisi end-to-end della pipeline (`Observatory → Monitoring → ViewModel → IPC → DOM`):**
+
+- **Observatory & Monitoring:** `evaluateAgenticIntensity` (`src/monitoring/rules.ts`) e `evaluateRepeatedContextProcessing` leggono esattamente gli stessi campi canonici proiettati da `projectAgenticActivity` (`src/ui/viewmodel.ts`): `agentic.inferencesInLatestTurn`, `agentic.userTurnCount`, `burnRate.windowCoverage`, `burnRate.cacheReadTokensPerMin`, `burnRate.inputTokensPerMin`. Se entrambe le regole sono `active`, i tre valori proiettati non possono risultare `null`.
+- **Verifica su sessione Claude Code reale locale (`43927c79-8fa2-4044-8c50-c499447e36fa.jsonl`, 9.313 righe):** testata su caricamento iniziale (`71` inf, `1.60M`, `99.8%`), append incrementale simulato (`67` inf, `2.03M`, `99.8%` con `agentic_intensity:critical` + `repeated_context_processing:warning`) e decadimento idle `+60s` (`67` inf, `1.36M`, `99.8%`). `snapshotChangeSignature` e `sidebarViewModelSignature` invalidano correttamente a ogni variazione.
+- **Root cause identificata (`src/webview/sidebar.ts`):** quando un pacchetto `.vsix` con la **stessa versione `0.1.1`** viene installato in-place sopra un Extension Host già in esecuzione senza eseguire *Reload Window*, Node mantiene in `require.cache` il vecchio `out/src/ui/viewmodel.js` (pre-PF-006, privo del campo `agenticActivity`, quindi `vm.agenticActivity === undefined`), mentre la Sidebar (`retainContextWhenHidden: false`) carica da disco il nuovo `out/webview/webview/sidebar.js`. In `SidebarView.update()`, `vm.agenticActivity !== null` valutava `true` per `undefined` e `updateAgentic()` usciva silenziosamente su `if (!ag) return;`, lasciando congelati i placeholder `—` / `—` / `—` mentre `01 / CONTEXT` e `02 / PROCESSING RATE` (`620.9K`, `3.0`, `616.7K`) continuavano ad aggiornarsi live.
+- **Correzione applicata (`src/webview/sidebar.ts`):** `updateAgentic()` gestisce esplicitamente l'assenza di `vm.agenticActivity` (skew host/webview) senza inventare valori: azzera i display a `—` (`.is-dim` / `.is-empty`), imposta l'aside di sezione a `Reload window` e mostra l'avviso `▲ Reload VS Code window to finish updating Sentra`.
+
+### Finding 2 — Rimozione completa della Status Bar
+
+- **Decisione:** rimossa completamente la Status Bar di Sentra (`statusBarItem` in `src/ui/controller.ts`, `StatusBarSink`/`syncStatusBar()` in `src/ui/core.ts`, `StatusBarState`/`buildStatusBarState()` in `src/ui/viewmodel.ts`, relativi test in `test/ui.test.ts` e `test/antigravity.test.ts`), eliminando il duplicato informativo e i relativi identificativi tecnici in tooltip. Restano integralmente preservati il **Preventive Rules Ledger** nella Dashboard e l'alerting contestuale nella Sidebar (incluso l'indicatore cross-provider `NEXT / <COD>` nello Swiss Index).
+
+### Validazione della Post-release Correction
+
+- **Unit & Integration (`npm run typecheck`, `npm run build`, `npm test`):** **75/75 PASS** (rimosso il test dedicato a `buildStatusBarState`, tutti gli altri test verdi senza regressioni).
+- **Verifica live multi-provider (`Codex`, `Claude Code`, `Antigravity`):** confermate proiezioni e render DOM di `04 / AGENTIC ACTIVITY` in Chrome headless su tutti e tre i provider (`Codex`, `Claude Code`, `Antigravity`), oltre allo scenario di skew host/webview (`RELOAD WINDOW` + `▲ Reload VS Code window to finish updating Sentra`).
+
+### Limitazioni residue e nota operativa di aggiornamento
+
+- **Reload richiesto dopo reinstallazione a parità di versione (`0.1.1`):** quando `sentra-0.1.1.vsix` viene reinstallato in-place sopra una build precedente della stessa versione `0.1.1` in un'istanza VS Code già aperta, Node mantiene in `require.cache` il modulo `viewmodel.js` precedente fino al riavvio dell'Extension Host. È pertanto necessario eseguire **`Developer: Reload Window`** (o riavviare VS Code) dopo l'installazione del VSIX aggiornato; in caso contrario la Sidebar segnala esplicitamente `RELOAD WINDOW` / `▲ Reload VS Code window to finish updating Sentra` invece di mostrare `—` silenziosi.
