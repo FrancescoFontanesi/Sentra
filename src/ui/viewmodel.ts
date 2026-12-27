@@ -743,6 +743,10 @@ function projectAuditProviderSection(section: ProviderAuditSection): AuditProvid
   const externalBoundaryCount = section.sources.filter((s) => s.status === 'external_boundary').length;
   const blockedSensitiveCount = section.sources.filter((s) => s.status === 'blocked_sensitive').length;
 
+  const startup = section.configuredStartup;
+  const review = startup?.review;
+  const cache = section.codexApps;
+  const recent = section.recentUtilization;
   const dc = section.footprint.declaredConfiguration;
   const sf = section.footprint.staticFilesystem;
   const rt = section.footprint.observedRuntime;
@@ -773,6 +777,22 @@ function projectAuditProviderSection(section: ProviderAuditSection): AuditProvid
   return {
     provider: section.provider,
     providerLabel: PROVIDER_META[section.provider].label,
+    ...(startup ? { startup: {
+      input: startup.subtotalTokens, model: startup.model, method: startup.method, source: startup.source, deferredToolTokens: startup.deferredToolTokens,
+      rows: startup.rows.map(({ label, tokens, unquantifiedComponentIds }) =>
+        ({ label: label + (unquantifiedComponentIds.length ? ' (partial)' : ''), tokens })),
+      limitations: startup.limitations,
+      ...(cache?.status === 'cached' ? { appCatalog: {
+        tools: cache.tools, bytes: cache.schemaBytes, estimatedTokens: cache.estimatedTokens, sessions: recent?.selection.scannedSessions ?? 0,
+        coverage: recent?.coverage.status ?? 'unavailable',
+        apps: cache.apps.map(({ name, tools, schemaBytes, estimatedTokens, directCalls, indirectRequests }) =>
+          ({ name, tools, schemaBytes, estimatedTokens, directCalls, indirectRequests })),
+      } } : (section.provider === 'codex' ? { appCacheReason: cache?.reason } : {})),
+      ...(review && recent ? { review: {
+        count: review.componentIds.length, tokens: review.estimatedTokens,
+        sessions: recent.selection.scannedSessions, coverage: recent.coverage.status,
+      } } : {}),
+    } } : {}),
     ...(section.harnessVersion !== undefined ? { harnessVersion: section.harnessVersion } : {}),
     harnessTrustStatus: section.harnessTrust.status,
     staticCoverage: section.coverage.staticStatus,

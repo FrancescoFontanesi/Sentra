@@ -46,12 +46,16 @@ Six deterministic rules with hysteresis continuously evaluate each provider snap
 
 ## Harness Auditor
 
-Run an on-demand, read-only audit (`Sentra: Open Harness Auditor` or `Sentra: Run Harness Audit`) across **Codex**, **Claude Code**, and **Antigravity** simultaneously or individually:
+Run an on-demand audit (`Sentra: Open Harness Auditor` or `Sentra: Run Harness Audit`) across **Codex**, **Claude Code**, and **Antigravity** simultaneously or individually:
 
 - **7 Component Categories:** `agent`, `hook`, `instruction_file`, `mcp_server`, `plugin`, `provider_routing`, `skill`
-- **3 Separated Footprint Axes:** Static filesystem bytes, declared configuration counts/bytes, and observed runtime signals (never conflated into guessed token counts)
+- **Initial Context Estimate:** what each harness loads before your first prompt, split into the same categories for every provider. Obtained from the provider CLIs without sending a prompt to a model; partial estimates, not a measurement of a real request
+- **Per-component Cost and Recent Use:** estimated tokens, usage in the latest 50 local sessions, and origin for each skill, agent and instruction file
+- **3 Separated Footprint Axes (JSON export):** Static filesystem bytes, declared configuration counts/bytes, and observed runtime signals
 - **Overlap Detection:** Identifier collisions and verified structural equivalences across scopes
-- **Exportable Reports:** Open full JSON or compact Markdown directly in VS Code
+- **Exportable Reports:** Open full JSON or compact Markdown directly in VS Code. Select one provider before exporting to hand a small report to a coding agent
+
+Sentra does not modify your harness configuration. The provider CLIs it runs may update their own logs and caches.
 
 ![Sentra Dashboard — Harness Auditor](docs/images/05-dashboard-auditor.png)
 

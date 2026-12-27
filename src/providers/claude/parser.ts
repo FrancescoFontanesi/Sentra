@@ -5,6 +5,7 @@ import {
   asStr,
   asTs,
   compactIds,
+  hasInvalidTokenCounters,
   pick,
   pickNums,
   type DiagnosticEvent,
@@ -188,8 +189,8 @@ export function parseClaudeTranscriptRecord(
 
     const observations: Array<ObservationEnvelope<JsonObject>> = [];
     const usage = extractUsage(msg?.usage);
-    if (usage) {
-      observations.push(makeObs('usage_point', 'assistant', baseIds, {
+    if (usage || ctx.extractAuditDetails) {
+      observations.push(makeObs(usage ? 'usage_point' : 'runtime_evidence', usage ? 'assistant' : 'audit_unmeasured_request', baseIds, {
         kind: 'assistant_usage',
         ...pick(rec, ASSISTANT_META_KEYS),
         ...(asStr(msg?.model) !== undefined ? { actualModel: asStr(msg?.model) } : {}),
@@ -197,7 +198,8 @@ export function parseClaudeTranscriptRecord(
         hasThinkingBlocks: thinkingBlockCount > 0,
         thinkingBlockCount,
         ...(hasAttr ? { attribution } : {}),
-        usage,
+        ...(usage ? { usage } : {}),
+        ...(ctx.extractAuditDetails && hasInvalidTokenCounters(msg?.usage, USAGE_NUM_KEYS) ? { auditUsageInvalid: true } : {}),
       }));
     }
 
@@ -321,6 +323,7 @@ export function parseClaudeTranscriptRecord(
           name,
           loadingMode,
           schemaBytes: Buffer.byteLength(JSON.stringify(tObj), 'utf8'),
+          schemaCodePoints: [...JSON.stringify(tObj)].length,
           ...(schemaSha256 ? { schemaSha256 } : {}),
         });
       }
@@ -334,6 +337,8 @@ export function parseClaudeTranscriptRecord(
           : undefined;
       auditExtra = {
         toolsTotalBytes: Buffer.byteLength(JSON.stringify(rawTools), 'utf8'),
+        toolsTotalCodePoints: [...JSON.stringify(rawTools)].length,
+        ...(rawSystem ? { systemCodePoints: rawSystem.reduce<number>((n, value) => n + [...(typeof value === 'string' ? value : JSON.stringify(value))].length, 0) } : typeof shape.system === 'string' ? { systemCodePoints: [...shape.system].length } : {}),
         tools,
         ...(systemBlockBytes ? { systemBlockBytes } : {}),
       };

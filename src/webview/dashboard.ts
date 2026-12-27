@@ -1,7 +1,7 @@
 // Streamlined Analytical Dashboard:
 // - 01 / OBSERVATORY: Header -> Panel 01 Context Analysis (full-width chart + integrated Context Budget Analysis)
 //                     -> Diagnostic 01 Preventive Rules Ledger (compact expandable table)
-// - 02 / HARNESS AUDITOR: Compact Diagnostic Summary (unchanged).
+// - 02 / HARNESS AUDITOR: Provider inventory and observed startup context.
 
 import type {
   AlertItemVM,
@@ -675,23 +675,122 @@ export class DashboardView {
     );
     col.append(head, createRule());
 
-    const maxCat = Math.max(1, ...sec.componentsByCategory.map((c) => c.count));
-    const barsWrap = el('div');
-    barsWrap.style.display = 'flex';
-    barsWrap.style.flexDirection = 'column';
-    barsWrap.style.gap = '5px';
-    barsWrap.append(
-      el('span', 't-hud-tag', `CATEGORIES (${sec.componentsTotal} TOTAL · ${sec.enabledSummary.enabled} EN / ${sec.enabledSummary.disabled} DIS)`)
-    );
-    for (const c of sec.componentsByCategory) {
-      const r = el('div', 'cat-bar-row');
-      r.append(el('span', 'mut', c.category.toUpperCase()));
-      const tr = el('div', 'cat-bar-track');
-      const fl = el('div', 'cat-bar-fill');
-      fl.style.width = `${Math.max(2, (c.count / maxCat) * 100).toFixed(1)}%`;
-      tr.append(fl);
-      r.append(tr, el('span', 't-data', String(c.count)));
-      barsWrap.append(r);
+    const barsWrap = el('div', 'aud-fp-grid');
+    const startup = sec.startup;
+    if (startup) {
+      barsWrap.append(
+        el('span', 't-hud-tag', sec.providerLabel.toUpperCase() + ' STARTUP / CURRENT CONFIG'),
+        el('span', 't-num-lg', startup.input === null ? 'N/A' : '~' + startup.input.toLocaleString('en-US')),
+        el('span', 't-micro', startup.model ? 'TOKENS / PARTIAL / ' + startup.model : 'TOKENS / PARTIAL'),
+        el('span', 't-data mut', startup.method === 'claude_context_estimate'
+          ? 'Current native Claude context estimate. Zero-turn report with model generation blocked.'
+          : startup.source === 'native_prompt'
+            ? 'Estimate of the model-visible input rendered by the Codex CLI, without a model call.'
+            : startup.source === 'native_session'
+              ? 'System prompt and tools come from a recorded Antigravity session; skills and rules are current.'
+              : startup.source === 'native_catalog'
+            ? 'Partial estimate from the native catalog and global files. Native context total is unavailable.'
+            : 'Partial estimate from current global settings and local files. Native context total is unavailable.'),
+        createRule()
+      );
+      const max = Math.max(0, ...startup.rows.map(r => r.tokens ?? 0));
+      if (max > 0) {
+        barsWrap.append(el('span', 't-hud-tag', 'ESTIMATED TEXT / TOKENS'));
+        for (const { label, tokens } of startup.rows) {
+          if (tokens === null) continue;
+          const row = el('div', 'aud-impact');
+          const track = el('div', 'cat-bar-track');
+          track.setAttribute('aria-hidden', 'true');
+          const fill = el('div', 'cat-bar-fill');
+          fill.style.width = (100 * tokens / max).toFixed(2) + '%';
+          track.append(fill);
+          row.append(el('span', undefined, label), el('span', 't-data', tokens.toLocaleString('en-US')), track);
+          barsWrap.append(row);
+        }
+        barsWrap.append(el('span', 't-data mut', startup.method === 'claude_context_estimate'
+          ? 'Relative to the largest category. Native values are rounded estimates.'
+          : startup.method === 'utf8_bytes_div_3'
+            ? 'Relative to the largest block. Native bytes / 3 unit, above billed tokens.'
+            : 'Relative to the largest block. Unicode / 4 estimates of the surfaces listed below.'));
+      }
+      if (startup.deferredToolTokens !== undefined) barsWrap.append(el('span', 't-data mut',
+        '~' + startup.deferredToolTokens.toLocaleString('en-US') + ' tokens of deferred tool definitions / excluded from startup subtotal.'));
+      const unknown = startup.rows.filter(row => row.tokens === null).map(row => row.label);
+      if (unknown.length) barsWrap.append(el('span', 't-data mut', 'Unmeasured / ' + unknown.join(', ')));
+      const limitations = el('details');
+      limitations.append(el('summary', 't-data', 'Coverage and limitations'));
+      for (const note of startup.limitations) limitations.append(el('p', 't-data mut', note));
+      barsWrap.append(limitations);
+      const catalog = startup.appCatalog;
+      if (catalog && !catalog.apps.length) {
+        barsWrap.append(createRule(), el('span', 't-hud-tag', 'APP SCHEMAS / LOCAL CACHE'),
+          el('span', 't-data', '0 enabled apps in cache / 0 tools / 0 tokens'));
+      } else if (catalog) {
+        barsWrap.append(createRule(), el('span', 't-hud-tag', 'APP SCHEMAS / LOCAL CACHE'),
+          el('span', 't-data', fmtBytes(catalog.bytes) + ' / ~' + catalog.estimatedTokens.toLocaleString('en-US') + ' tokens'));
+        const bar = el('div', 'aud-app-bar');
+        bar.setAttribute('aria-hidden', 'true');
+        const legend = el('div', 'aud-app-legend');
+        const groups = catalog.apps.slice(0, 3).map(({ name, schemaBytes }) => ({ name, schemaBytes }));
+        if (catalog.apps.length > 3) {
+          groups.push({ name: 'Other apps', schemaBytes: catalog.bytes - groups.reduce((sum, app) => sum + app.schemaBytes, 0) });
+        }
+        for (const group of groups) {
+          const share = 100 * group.schemaBytes / catalog.bytes;
+          const part = el('span');
+          part.style.width = share + '%';
+          bar.append(part);
+          legend.append(el('span', 't-data', group.name + ' ' + share.toFixed(1) + '%'));
+        }
+        if (groups.length) barsWrap.append(bar, legend);
+        const details = el('details', 'aud-apps');
+        details.append(
+          el('summary', 't-data', catalog.apps.length + ' enabled apps / ' + catalog.tools + ' cached tools / usage'),
+          el('p', 't-data mut', 'Projected definitions only. Exposure at startup is unknown. ' + catalog.sessions +
+            ' recent sessions across workspaces. Coverage: ' + catalog.coverage + '. Zero matches do not prove disuse.')
+        );
+        for (const app of catalog.apps) {
+          const row = el('div', 'aud-impact');
+          row.append(
+            el('span', undefined, app.name + ' / ' + (100 * app.schemaBytes / catalog.bytes).toFixed(1) + '%'),
+            el('span', 't-data', '~' + app.estimatedTokens.toLocaleString('en-US') + ' tokens'),
+            el('span', 'mut', app.tools + ' tools / ' + (app.directCalls ?? 'N/A') + ' calls / ' +
+              (app.indirectRequests ?? 'N/A') + ' indirect requests')
+          );
+          details.append(row);
+        }
+        barsWrap.append(el('span', 't-data mut', 'Share of cached schema bytes after config.toml filtering. Actual startup exposure is unknown.'), details);
+      } else if (startup.appCacheReason) {
+        barsWrap.append(el('span', 't-data mut', 'App cache unavailable / ' + startup.appCacheReason));
+      }
+      const review = startup.review;
+      barsWrap.append(createRule(), el('span', 't-hud-tag', 'CURRENT SKILLS / RECENT USAGE'));
+      if (review) {
+        barsWrap.append(
+          el('span', 't-num-lg', '~' + review.tokens.toLocaleString('en-US') + ' tokens'),
+          el('span', 't-data', review.count + ' catalog entries with no usage observed in ' + review.sessions +
+            ' sessions across workspaces. Coverage: ' + review.coverage + '.'),
+          el('span', 't-data mut', 'Estimated metadata for flagged skills. Check usage and dependencies before archiving.')
+        );
+      } else {
+        barsWrap.append(el('span', 't-data mut', 'N/A / Insufficient metadata or usage evidence.'));
+      }
+    } else {
+      const maxCat = Math.max(1, ...sec.componentsByCategory.map((c) => c.count));
+      barsWrap.style.gap = '5px';
+      barsWrap.append(
+        el('span', 't-hud-tag', `CATEGORIES (${sec.componentsTotal} TOTAL · ${sec.enabledSummary.enabled} EN / ${sec.enabledSummary.disabled} DIS)`)
+      );
+      for (const c of sec.componentsByCategory) {
+        const r = el('div', 'cat-bar-row');
+        r.append(el('span', 'mut', c.category.toUpperCase()));
+        const tr = el('div', 'cat-bar-track');
+        const fl = el('div', 'cat-bar-fill');
+        fl.style.width = `${Math.max(2, (c.count / maxCat) * 100).toFixed(1)}%`;
+        tr.append(fl);
+        r.append(tr, el('span', 't-data', String(c.count)));
+        barsWrap.append(r);
+      }
     }
 
     const diagWrap = el('div');
@@ -711,7 +810,7 @@ export class DashboardView {
             .filter(Boolean)
             .join(' · ') || 'OBSERVED';
 
-    diagWrap.append(el('span', 't-hud-tag', 'FOOTPRINT (3 SEPARATED AXES · TOKENS N/A)'));
+    diagWrap.append(el('span', 't-hud-tag', startup ? 'INVENTORY / FOOTPRINT' : 'FOOTPRINT (3 SEPARATED AXES · TOKENS N/A)'));
     const fpGrid = el('div', 'aud-fp-grid');
     const addFp = (axis: string, val: string, dim = false) => {
       const r = el('div', dim ? 'aud-fp-row aud-fp-row--dim' : 'aud-fp-row');

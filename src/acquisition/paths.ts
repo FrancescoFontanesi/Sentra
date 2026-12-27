@@ -101,50 +101,54 @@ export function isAllowedAntigravitySqlitePath(
   return false;
 }
 
+/** Shared across roots; each visited directory entry consumes one unit. */
+export interface DiscoveryBudget {
+  remaining: number;
+  limited: boolean;
+  signal?: AbortSignal;
+}
+
+/** Bounded mode streams entries; default retains the existing readdir behavior. */
+export async function* discoveryEntries(dir: string, budget?: DiscoveryBudget): AsyncGenerator<fs.Dirent> {
+  if (!budget) {
+    yield* await fs.promises.readdir(dir, { withFileTypes: true });
+    return;
+  }
+  if (budget.signal?.aborted || budget.limited) return;
+  const handle = await fs.promises.opendir(dir);
+  for await (const entry of handle) {
+    if (budget.signal?.aborted) break;
+    if (budget.remaining <= 0) { budget.limited = true; break; }
+    budget.remaining--;
+    yield entry;
+  }
+}
+
 /** Symlink/junction-safe walk with realpath cycle detection. */
-export async function walkFilesSafe(
-  rootDir: string,
-  maxDepth = 16
-): Promise<string[]> {
+export async function walkFilesSafe(rootDir: string, maxDepth = 16, budget?: DiscoveryBudget): Promise<string[]> {
   const results: string[] = [];
   const visited = new Set<string>();
-
   async function visit(dir: string, depth: number): Promise<void> {
-    if (depth > maxDepth) return;
+    if (depth > maxDepth || budget?.limited || budget?.signal?.aborted) return;
     let real: string;
-    try {
-      real = normalizeFsPath(await fs.promises.realpath(dir));
-    } catch {
-      return;
-    }
+    try { real = normalizeFsPath(await fs.promises.realpath(dir)); } catch { return; }
     if (visited.has(real)) return;
     visited.add(real);
-
-    let entries: fs.Dirent[];
     try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const e of entries) {
-      const full = normalizeFsPath(path.join(dir, e.name));
-      if (e.isDirectory()) {
-        await visit(full, depth + 1);
-      } else if (e.isFile()) {
-        results.push(full);
-      } else if (e.isSymbolicLink()) {
-        try {
-          const st = await fs.promises.stat(full);
-          if (st.isDirectory()) await visit(full, depth + 1);
-          else if (st.isFile()) results.push(full);
-        } catch {
-          // Ignore broken symlinks/junctions.
+      for await (const e of discoveryEntries(dir, budget)) {
+        const full = normalizeFsPath(path.join(dir, e.name));
+        if (e.isDirectory()) await visit(full, depth + 1);
+        else if (e.isFile()) results.push(full);
+        else if (e.isSymbolicLink()) {
+          try {
+            const st = await fs.promises.stat(full);
+            if (st.isDirectory()) await visit(full, depth + 1);
+            else if (st.isFile()) results.push(full);
+          } catch { /* Ignore broken symlinks/junctions. */ }
         }
       }
-    }
+    } catch { /* Ignore unreadable directories. */ }
   }
-
   await visit(rootDir, 0);
   return results;
 }

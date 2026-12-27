@@ -1,3 +1,5 @@
+import type { InitialContextEstimate } from './estimate.js';
+import type { RecentUtilizationReport } from './recent.js';
 import type { ProviderId } from '../acquisition/types.js';
 
 export const AUDIT_REPORT_SCHEMA_VERSION = '0.1.0' as const;
@@ -242,6 +244,8 @@ export interface DeclaredConfigurationFootprint {
 }
 
 export interface ObservedRuntimeFootprint {
+  /** Audit-only scalar character counts from recorded session surfaces, not startup occupancy. */
+  estimateCodePoints?: { system?: number; tools?: number };
   unit: 'serialized_json_utf8_bytes';
   provenance: ProvenanceKind;
   distinctShapesCount?: number;
@@ -312,7 +316,27 @@ export interface RuntimeSubagentSummary {
   modelsObserved: string[];
 }
 
+export interface CodexStartup {
+  scope: 'recent_across_workspaces';
+  sessionId: string;
+  observedAt: number;
+  inputTokens: number;
+  model?: string;
+  method: 'unicode_codepoints_div_4';
+  estimatedTokens: {
+    skillCatalog: number | null;
+    instructions: number | null;
+    developerOther: number | null;
+    userOther: number | null;
+  };
+  baseInstructionsAlternative: number | null;
+  catalogEntries: number;
+  linked: Array<{ componentId: string; codePoints: number }>;
+  reviewScenario?: { componentIds: string[]; estimatedTokens: number };
+}
+
 export interface RuntimeAuditSection {
+  codexStartup?: CodexStartup;
   status: 'observed' | 'no_session' | 'unreadable';
   sessionId?: string;
   selectionReason: string;
@@ -335,6 +359,54 @@ export interface RuntimeAuditSection {
   hookExecutions: RuntimeHookSummary[];
   executedSubagents: RuntimeSubagentSummary[];
   coverageNotes: string[];
+  /** Audit-only aggregate projection; no transcript content or component token attribution. */
+  context?: AuditContextSnapshot;
+}
+
+export interface FirstObservedInput {
+  status: 'candidate' | 'unavailable';
+  provenance: 'observed';
+  source: 'reconciled.direct_inference';
+  /** Readers do not certify transcript completeness or that this is the first actual request. */
+  isVerifiedInitialContext: false;
+  sessionId?: string;
+  model?: string;
+  observedAt: number | null;
+  directInferenceCount: number;
+  tokens: { input: number; uncachedInput: number | null; cacheRead: number | null; cacheWrite: number | null; output: number | null; reasoning: number | null; total: number | null } | null;
+  limitations: string[];
+}
+
+export interface AuditContextSnapshot {
+  firstObservedInput: FirstObservedInput;
+  provider: ProviderId;
+  workspaceMatch: RuntimeAuditSection['workspaceMatch'];
+  sessionId?: string;
+  model?: string;
+  capturedAt: number;
+  observedAt: number | null;
+  provenance: 'observed';
+  source: 'observatory.direct_input';
+  currentInputTokens: number | null;
+  capacityTokens: number | null;
+  capacitySource: 'manual' | 'unavailable';
+  occupancyPercent: number | null;
+  availability: 'observed' | 'partial' | 'unavailable';
+  /** Latest recorded direct inference, not a guarantee of current provider in-memory state. */
+  isCurrent: boolean;
+  limitations: string[];
+  native: {
+    provenance: 'native';
+    source: 'codex.token_count.last_token_usage';
+    model?: string;
+    producerVersion?: string;
+    observedAt: number | null;
+    usedTokens: number;
+    windowTokens: number | null;
+    /** Pinned Codex 0.164.0 display formula; null for an unverified producer version. */
+    remainingPercent: number | null;
+    isCurrent: boolean;
+  } | null;
 }
 
 export type AuditDiagnosticCode =
@@ -361,7 +433,37 @@ export interface ProviderTrustEvidence {
   declaredValue?: string;
 }
 
+export interface ConfiguredStartup {
+  provider: ProviderId;
+  scope: 'global_configuration';
+  source: 'local_files' | 'native_context' | 'native_catalog' | 'native_prompt' | 'native_session';
+  /** CLI that produced the native numbers. */
+  cli?: { version: string; path: string };
+  /** Recorded session a native breakdown was read from. */
+  session?: { id: string; recordedAt: string; workspace?: string };
+  model?: string;
+  method: 'unicode_codepoints_div_4' | 'claude_context_estimate' | 'utf8_bytes_div_3';
+  coverage: 'partial' | 'unavailable';
+  subtotalTokens: number | null;
+  deferredToolTokens?: number;
+  tokenCountSource?: 'api' | 'local_fallback' | 'mixed';
+  rows: Array<{
+    category: string;
+    label: string;
+    tokens: number | null;
+    components: Array<{ componentId: string; estimatedTokens: number }>;
+    unquantifiedComponentIds: string[];
+    nativeEntries?: Array<{ name: string; source: 'builtin' | 'plugin' | 'user' | 'managed' | 'claude_ai' | 'unknown'; estimatedTokens: number; componentIds: string[]; path?: string }>;
+  }>;
+  limitations: string[];
+  review?: { componentIds: string[]; estimatedTokens: number };
+}
+
 export interface ProviderAuditSection {
+  configuredStartup?: ConfiguredStartup;
+  codexApps?: import('./codex-apps.js').CodexApps;
+  initialContext?: InitialContextEstimate;
+  recentUtilization?: RecentUtilizationReport;
   provider: ProviderId;
   harnessVersion?: string;
   configRoots: string[];
@@ -398,6 +500,11 @@ export interface HarnessAuditReport {
 }
 
 export interface AuditOptions {
+  /** Native zero-turn context command. Explicit executable/arguments support isolated tests. */
+  claudeContext?: { enabled?: boolean; executable?: string; launcherArgs?: string[]; timeoutMs?: number };
+  antigravityContext?: { enabled?: boolean; executable?: string; launcherArgs?: string[]; timeoutMs?: number };
+  codexContext?: { enabled?: boolean; executable?: string; launcherArgs?: string[]; timeoutMs?: number };
+  signal?: AbortSignal;
   workspace?: string;
   vscodeWorkspaceTrusted?: boolean;
   providers?: ProviderId[];
@@ -413,11 +520,21 @@ export interface AuditOptions {
   env?: NodeJS.ProcessEnv;
   checkPidLiveness?: boolean;
   nowMs?: () => number;
+  /** Same manual capacity configuration consumed by Observatory; never inferred from model metadata. */
+  contextCapacity?: Partial<Record<ProviderId, number | null>>;
 }
 
 /** Internal-only metadata used during analysis and never serialized into `HarnessAuditReport`. */
 export interface InternalComponentMeta {
   componentId: string;
+  textCodePoints?: number;
+  skillMetadataCodePoints?: number;
+  agentMetadataCodePoints?: number;
+  runtimeSystemCodePoints?: number;
+  runtimeToolsCodePoints?: number;
+  runtimeSystemToolsCodePoints?: number;
+  runtimeMcpCodePoints?: number;
+  localMcpCodePoints?: number;
   internalContentSha256?: string;
   isSymlink?: boolean;
   externalSymlinkTarget?: boolean;

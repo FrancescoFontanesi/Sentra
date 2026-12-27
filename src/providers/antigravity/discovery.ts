@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isAllowedAntigravitySqlitePath, normalizeFsPath, resolveCanonicalPath } from '../../acquisition/paths.js';
+import { discoveryEntries, isAllowedAntigravitySqlitePath, normalizeFsPath, resolveCanonicalPath, type DiscoveryBudget } from '../../acquisition/paths.js';
 import type { DiscoveredSource } from '../../acquisition/types.js';
 
 export interface AntigravityDiscoveryOptions {
+  discoveryBudget?: DiscoveryBudget;
   /** Override unified root (`~/.gemini/antigravity`). */
   agyDir?: string;
   /** Override legacy CLI root (`~/.gemini/antigravity-cli`). */
@@ -85,8 +86,7 @@ export async function discoverAntigravitySources(
     const brainDir = path.join(root, 'brain');
     if (fs.existsSync(brainDir)) {
       try {
-        const entries = await fs.promises.readdir(brainDir, { withFileTypes: true });
-        for (const e of entries) {
+        for await (const e of discoveryEntries(brainDir, options.discoveryBudget)) {
           if (!e.isDirectory() || !UUID_RE.test(e.name)) continue;
           const convId = e.name.toLowerCase();
           const trPath = normalizeFsPath(
@@ -119,8 +119,7 @@ export async function discoverAntigravitySources(
     const convDir = path.join(root, 'conversations');
     if (fs.existsSync(convDir)) {
       try {
-        const entries = await fs.promises.readdir(convDir, { withFileTypes: true });
-        for (const e of entries) {
+        for await (const e of discoveryEntries(convDir, options.discoveryBudget)) {
           if (!e.isFile() || !e.name.toLowerCase().endsWith('.db')) continue;
           const convId = e.name.slice(0, -3).toLowerCase();
           if (!UUID_RE.test(convId)) continue;

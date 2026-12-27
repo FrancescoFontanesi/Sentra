@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import { isAllowedAntigravitySqlitePath, resolveCanonicalPath } from '../../acquisition/paths.js';
 import {
+  decodeAntigravityContextBreakdown,
   decodeAntigravityStepMetadata,
   decodeAntigravityTrajectoryWorkspace,
   workspaceUriToPath,
+  type AntigravityContextBreakdown,
   type AntigravityModelUsage,
 } from './proto.js';
 
@@ -305,6 +307,30 @@ export async function readAntigravityConversationEnrichment(
       steps: [],
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+/** Context breakdown recorded with the first generation of one conversation, if any. */
+export async function readAntigravityContextBreakdown(
+  dbPath: string,
+  allowedRoots: readonly string[]
+): Promise<AntigravityContextBreakdown | undefined> {
+  const canonical = await resolveCanonicalPath(dbPath);
+  const canonicalRoots = await Promise.all(allowedRoots.map((r) => resolveCanonicalPath(r)));
+  if (!isAllowedAntigravitySqlitePath(canonical, canonicalRoots)) return undefined;
+  let db: SqliteDatabase | null = null;
+  try {
+    db = openReadOnly(canonical);
+    const row = db?.prepare('SELECT data FROM gen_metadata ORDER BY idx LIMIT 1').get();
+    return row?.data instanceof Uint8Array ? decodeAntigravityContextBreakdown(row.data) : undefined;
+  } catch {
+    return undefined;
   } finally {
     try {
       db?.close();

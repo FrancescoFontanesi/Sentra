@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readJsonlSource, readJsonSnapshot, SourceCursorStore } from '../../acquisition/jsonl-reader.js';
-import { normalizeFsPath, stripRolloutExtension, walkFilesSafe } from '../../acquisition/paths.js';
+import { normalizeFsPath, stripRolloutExtension, walkFilesSafe, type DiscoveryBudget } from '../../acquisition/paths.js';
 import type { AcquisitionBatch, DiagnosticEvent, DiscoveredSource, JsonObject, ObservationEnvelope } from '../../acquisition/types.js';
 import type { WatchTarget } from '../../acquisition/watcher.js';
 import {
@@ -13,6 +13,7 @@ import {
 } from './parser.js';
 
 export interface CodexDiscoveryOptions {
+  discoveryBudget?: DiscoveryBudget;
   codexHome?: string;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
@@ -39,7 +40,7 @@ export async function discoverCodexSources(
 
   const addRollouts = async (dir: string, kind: string, watchPlain: boolean) => {
     if (!fs.existsSync(dir)) return;
-    for (const filePath of await walkFilesSafe(dir)) {
+    for (const filePath of await walkFilesSafe(dir, 16, options.discoveryBudget)) {
       const zst = filePath.endsWith('.jsonl.zst');
       if (!zst && !filePath.endsWith('.jsonl')) continue;
       sources.push({

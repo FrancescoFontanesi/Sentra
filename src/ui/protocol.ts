@@ -205,6 +205,25 @@ export interface DownsampledSeriesVM {
 }
 
 export interface AuditProviderSummaryVM {
+  startup?: {
+    input: number | null;
+    model?: string;
+    method: 'unicode_codepoints_div_4' | 'claude_context_estimate' | 'utf8_bytes_div_3';
+    source: 'local_files' | 'native_context' | 'native_catalog' | 'native_prompt' | 'native_session';
+    deferredToolTokens?: number;
+    rows: Array<{ label: string; tokens: number | null }>;
+    limitations: string[];
+    appCacheReason?: string;
+    appCatalog?: {
+      tools: number;
+      bytes: number;
+      estimatedTokens: number;
+      sessions: number;
+      coverage: string;
+      apps: Array<{ name: string; tools: number; schemaBytes: number; estimatedTokens: number; directCalls: number | null; indirectRequests: number | null }>;
+    };
+    review?: { count: number; tokens: number; sessions: number; coverage: string };
+  };
   provider: UiProviderId;
   providerLabel: string;
   harnessVersion?: string;

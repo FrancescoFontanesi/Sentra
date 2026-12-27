@@ -1474,6 +1474,7 @@ body {
   align-items: start;
 }
 .aud-fp-grid {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -1498,6 +1499,59 @@ body {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+.aud-callout .mark {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.aud-impact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-2);
+  font: 12px/1.4 var(--font-mono);
+}
+.aud-app-bar, .aud-app-legend {
+  display: flex;
+}
+.aud-app-bar {
+  height: 12px;
+}
+.aud-app-bar span, .aud-app-legend span::before {
+  background: var(--segment, var(--ink));
+}
+.aud-app-bar span + span {
+  border-left: 1px solid var(--ground);
+}
+.aud-app-legend {
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+}
+.aud-app-legend span::before {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: var(--space-1);
+}
+:is(.aud-app-bar, .aud-app-legend) span:nth-child(2) { --segment: var(--ink-muted); }
+:is(.aud-app-bar, .aud-app-legend) span:nth-child(3) { --segment: var(--ink-disabled); }
+:is(.aud-app-bar, .aud-app-legend) span:nth-child(4) { --segment: repeating-linear-gradient(120deg, var(--line), var(--line) 3px, var(--ink-muted) 3px, var(--ink-muted) 4px); }
+.aud-apps summary {
+  cursor: pointer;
+  padding-block: var(--space-2);
+}
+.aud-apps .aud-impact {
+  padding-block: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+.aud-apps .mut {
+  grid-column: 1 / -1;
+}
+.aud-impact .cat-bar-track {
+  grid-column: 1 / -1;
+  height: 6px;
+  background: var(--line);
+  border: none;
 }
 .cat-bar-row {
   display: grid;

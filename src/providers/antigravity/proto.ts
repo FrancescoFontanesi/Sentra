@@ -189,3 +189,36 @@ export function decodeAntigravityTrajectoryWorkspace(buf: Uint8Array): string | 
   }
   return undefined;
 }
+
+export interface AntigravityContextBreakdown {
+  total: number;
+  categories: Array<{ label: string; tokens: number; entries: Array<{ name: string; tokens: number }> }>;
+}
+
+/**
+ * Per-category context accounting recorded in gen_metadata.f1.f9.f10. Only short labels and counts are
+ * decoded: the same blob holds the full prompt. Undefined unless the categories add up to the total.
+ */
+export function decodeAntigravityContextBreakdown(buf: Uint8Array): AntigravityContextBreakdown | undefined {
+  const all = (bytes: Uint8Array | undefined, field: number) =>
+    (bytes && decodeFlat(bytes) || []).filter((f) => f.field === field);
+  const sub = (bytes: Uint8Array | undefined, field: number) => all(bytes, field)[0]?.bytes;
+  const num = (bytes: Uint8Array, field: number) => all(bytes, field)[0]?.varint ?? 0;
+  const label = (bytes: Uint8Array) => decodeAsciiToken(sub(bytes, 1), 80);
+
+  const node = sub(sub(sub(buf, 1), 9), 10);
+  if (!node) return undefined;
+  const total = num(node, 1);
+  const categories: AntigravityContextBreakdown['categories'] = [];
+  for (const { bytes } of all(sub(node, 3), 1)) {
+    const name = bytes && label(bytes);
+    if (!bytes || !name) return undefined;
+    const entries = all(bytes, 5).flatMap((f) => {
+      const entry = f.bytes && label(f.bytes);
+      return f.bytes && entry ? [{ name: entry, tokens: num(f.bytes, 3) }] : [];
+    });
+    categories.push({ label: name, tokens: num(bytes, 4), entries });
+  }
+  if (!total || categories.reduce((sum, c) => sum + c.tokens, 0) !== total) return undefined;
+  return { total, categories };
+}

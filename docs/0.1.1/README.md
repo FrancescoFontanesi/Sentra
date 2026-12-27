@@ -2,6 +2,14 @@
 
 Indice degli interventi di manutenzione completati per la release `0.1.1`. Torna all'[indice delle versioni](../README.md).
 
+## Proposte architetturali (`0.1.1`)
+
+| ID | Titolo | Stato |
+|---|---|---|
+| [ADR-007](ADR-007-harness-context-optimization-llm-handshake.md) | Harness Context Optimization & LLM Handshake | Accepted (concluso; WS2/WS3 esclusi) |
+
+Realizzato WS1: contesto iniziale dalle fonti native dei tre provider, Recent Utilization sulle ultime 50 sessioni e report Markdown compatto (ADR §15). WS2 e WS3 sono esclusi (ADR §16). La corrispondenza con la prima richiesta reale non è dimostrata.
+
 ## Lifecycle dei Post-Fix (PF)
 
 Ogni intervento di manutenzione segue un ciclo di vita strutturato in tre fasi:

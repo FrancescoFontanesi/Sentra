@@ -303,6 +303,7 @@ test('Codex static + runtime audit: discovery, trust separation, symlink dedup, 
     const beforeState = hashDirState(tmp);
     const fixedNow = () => Date.parse('2026-11-25T01:00:00.000Z');
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['codex'],
       workspace,
       vscodeWorkspaceTrusted: false, // Deliberately distinct from Codex harness trust = 'trusted'!
@@ -433,6 +434,7 @@ test('Codex static + runtime audit: discovery, trust separation, symlink dedup, 
 
     // 11. Determinism across repeated runs (zero state accumulation)
     const report2 = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['codex'],
       workspace,
       vscodeWorkspaceTrusted: false,
@@ -563,6 +565,7 @@ test('Claude Code static + runtime audit: shapeHash vs API requests, deferred/pl
     fs.utimesSync(path.join(claudeDir, 'settings.json'), futureDate, futureDate);
 
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['claude'],
       workspace,
       vscodeWorkspaceTrusted: true,
@@ -635,6 +638,10 @@ test('Claude Code static + runtime audit: shapeHash vs API requests, deferred/pl
     assert.equal(mdText.includes('\n# FAKE HEADING'), false);
     assert.ok(mdText.includes('Sentra Harness Audit Report'));
     assert.ok(mdText.includes('ws_mcp_enabled'));
+    const unmatched = JSON.parse(jsonText).providers.claude.recentUtilization.unmatchedExposedTools;
+    assert.ok(unmatched.includes('Bash'));
+    assert.ok(!unmatched.includes('DeferredToolPlaceholder'));
+    assert.ok(!unmatched.includes('mcp__ws_mcp_enabled__query'));
     for (const forbidden of [
       'SECRET_CLAUDE_OAUTH',
       'SECRET_ANTHROPIC_KEY',
@@ -670,6 +677,8 @@ test('Static audit works cleanly when no runtime sessions exist and handles malf
     writeFile(path.join(claudeDir, 'CLAUDE.md'), '# Only static claude instructions\n');
 
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
+      env: {},
       codexHome,
       claudeConfigDir: claudeDir,
       claudeJsonPath: claudeJson,
@@ -752,6 +761,7 @@ test('Security boundaries: prefix collisions, symlinked roots, sensitive symlink
     }
 
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['codex'],
       workspace: ws,
       codexHome,
@@ -811,6 +821,7 @@ test('Workspace mismatch runtime is NOT silently correlated to workspace config;
     );
 
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['codex'],
       workspace: wsRequested,
       codexHome,
@@ -908,8 +919,10 @@ test('Concurrent runHarnessAudit calls with different options remain isolated an
     writeFile(path.join(wsA, 'AGENTS.md'), '# A\n');
     writeFile(path.join(wsB, 'AGENTS.md'), '# B longer instructions\n');
     const [repA, repB] = await Promise.all([
-      runHarnessAudit({ providers: ['codex'], workspace: wsA, codexHome, homeDir: tmp, managedCodexDirs: [] }),
-      runHarnessAudit({ providers: ['codex'], workspace: wsB, codexHome, homeDir: tmp, managedCodexDirs: [] }),
+      runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false}, providers: ['codex'], workspace: wsA, codexHome, homeDir: tmp, managedCodexDirs: [] }),
+      runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false}, providers: ['codex'], workspace: wsB, codexHome, homeDir: tmp, managedCodexDirs: [] }),
     ]);
     assert.equal(repA.providers.codex?.footprint.staticFilesystem.uniqueFileBytes, Buffer.byteLength('# A\n', 'utf8'));
     assert.equal(repB.providers.codex?.footprint.staticFilesystem.uniqueFileBytes, Buffer.byteLength('# B longer instructions\n', 'utf8'));
@@ -918,7 +931,7 @@ test('Concurrent runHarnessAudit calls with different options remain isolated an
   }
 });
 
-test('Compact Markdown formatter emits 6 structured sections, omits non-relevant bulk inventory, aggregates diagnostics, and stays deterministic', async () => {
+test('Markdown formatter preserves 6 sections, exposes startup coverage and aggregates diagnostics deterministically', async () => {
   const tmp = mkTmp('sentra-audit-compact-md-');
   const codexHome = path.join(tmp, '.codex');
   const ws = path.join(tmp, 'ws');
@@ -933,6 +946,7 @@ test('Compact Markdown formatter emits 6 structured sections, omits non-relevant
     writeFile(path.join(ws, 'AGENTS.md'), '# Project instructions\n');
 
     const report = await runHarnessAudit({
+      claudeContext: {enabled: false}, codexContext: {enabled: false},
       providers: ['codex'],
       workspace: ws,
       codexHome,
@@ -956,8 +970,12 @@ test('Compact Markdown formatter emits 6 structured sections, omits non-relevant
       assert.ok(md.includes(heading), `Missing required section: ${heading}`);
     }
 
-    // Bulk non-relevant skills must NOT be dumped individually in Markdown (they stay in JSON)
-    assert.equal(md.includes('bulk-skill-12'), false, 'Bulk static skill must not be duplicated in compact Markdown');
+    const current = report.providers.codex!.configuredStartup!;
+    const missing = current.rows.find(row => row.category === 'skills')!.unquantifiedComponentIds;
+    assert.ok(missing.some(id => id.endsWith(':bulk-skill-12')), 'Missing metadata must remain explicit in startup coverage');
+    assert.match(md, /bulk-skill-12.*N\/A/);
+    const relevant = md.split('## 05 / Relevant Components')[1]!.split('## 06 / Coverage & Limitations')[0]!;
+    assert.equal(relevant.includes('bulk-skill-12'), false, 'The selective inventory must not duplicate bulk components');
     assert.ok(formatAuditReportJson(report).includes('bulk-skill-12'), 'Full inventory must remain intact in JSON');
     // Core instruction file IS included in 05 / Relevant Components
     assert.ok(md.includes('AGENTS.md'), 'Core instruction file must be preserved in Relevant Components');

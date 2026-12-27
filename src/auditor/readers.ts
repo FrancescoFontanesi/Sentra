@@ -192,6 +192,23 @@ export function parseYamlFrontmatter(text: string): FrontmatterParseResult {
   };
 }
 
+/** Catalog descriptions are rendered as a single line. Accept a simple block description for sizing only. */
+export function frontmatterDescription(text: string, fm: FrontmatterParseResult): string | undefined {
+  if (fm.supported && typeof fm.fields.description === 'string') return fm.fields.description;
+  if (!fm.unsupportedReasons.every(reason => reason === 'yaml_block_scalar' || reason === 'yaml_unsupported_indentation')) return;
+  const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1];
+  if (!header) return;
+  const lines = header.split(/\r?\n/);
+  const index = lines.findIndex(line => /^description: [|>][+-]?\s*(?:#.*)?$/.test(line));
+  if (index < 0) return;
+  const description: string[] = [];
+  for (const line of lines.slice(index + 1)) {
+    if (line && !/^\s/.test(line)) break;
+    if (line.trim()) description.push(line.trim());
+  }
+  return description.length ? description.join(' ') : undefined;
+}
+
 export function sanitizeEndpoint(rawUrl: string): { origin?: string; hasStrippedParts: boolean } {
   try {
     const u = new URL(rawUrl.trim());

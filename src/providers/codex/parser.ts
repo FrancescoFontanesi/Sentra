@@ -4,6 +4,7 @@ import {
   asStr,
   asTs,
   compactIds,
+  hasInvalidTokenCounters,
   pick,
   pickNums,
   type DiagnosticEvent,
@@ -144,7 +145,7 @@ export function parseCodexRolloutRecord(
         kind: 'session_meta',
         ...pick(p, SESSION_META_KEYS),
         ...(git ? pick(git, ['branch', 'commit_hash']) : {}),
-        ...(baseInstructionsBytes !== undefined ? { baseInstructionsBytes } : {}),
+        ...(baseInstructionsBytes !== undefined ? { baseInstructionsBytes, baseInstructionsCodePoints: [...(typeof p.base_instructions === 'string' ? p.base_instructions : JSON.stringify(p.base_instructions))].length } : {}),
       },
       timestamp ?? asTs(p.timestamp)
     );
@@ -180,6 +181,7 @@ export function parseCodexRolloutRecord(
       },
       {
         kind: 'token_usage_record',
+        ...(ctx.extractAuditDetails && hasInvalidTokenCounters(p.usage, USAGE_KEYS) ? { auditUsageInvalid: true } : {}),
         ...(usage ? { usage } : {}),
         ...(turnUsage ? { turn_token_usage: turnUsage } : {}),
         ...(threadUsage ? { thread_token_usage: threadUsage } : {}),
@@ -295,6 +297,7 @@ export function parseCodexRolloutRecord(
                 name: subName,
                 ...(tName ? { namespace: tName } : {}),
                 schemaBytes: Buffer.byteLength(JSON.stringify(subObj), 'utf8'),
+                schemaCodePoints: [...JSON.stringify(subObj)].length,
                 ...(schemaSha256 ? { schemaSha256 } : {}),
               });
             }
@@ -304,12 +307,14 @@ export function parseCodexRolloutRecord(
             toolDetails.push({
               name: tName,
               schemaBytes: Buffer.byteLength(JSON.stringify(tObj), 'utf8'),
+              schemaCodePoints: [...JSON.stringify(tObj)].length,
               ...(schemaSha256 ? { schemaSha256 } : {}),
             });
           }
         }
         auditExtra = {
           totalSchemaBytes: Buffer.byteLength(JSON.stringify(tools), 'utf8'),
+          totalSchemaCodePoints: [...JSON.stringify(tools)].length,
           toolDetails,
         };
       }

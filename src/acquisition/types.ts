@@ -116,6 +116,16 @@ export const asObj = (v: unknown): JsonObject | undefined =>
 export const asStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 export const asNum = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+
+/** Audit quality marker before numeric allowlisting discards malformed native counters. Missing is not malformed. */
+export function hasInvalidTokenCounters(raw: unknown, keys: readonly string[]): boolean {
+  if (raw === undefined) return false;
+  const obj = asObj(raw);
+  return !obj || keys.some((key) => {
+    const value = obj[key];
+    return value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0);
+  });
+}
 export const asTs = (v: unknown): string | number | undefined =>
   typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) ? v : undefined;
 

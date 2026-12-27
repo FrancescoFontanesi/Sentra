@@ -4,6 +4,7 @@ import {
   asStr,
   asTs,
   compactIds,
+  hasInvalidTokenCounters,
   type JsonObject,
   type ObservationEnvelope,
   type SourcePosition,
@@ -101,12 +102,11 @@ export function parseAntigravityTranscriptRecord(
     const outputTokens = asNum(obj.output_tokens);
     const model = asStr(obj.model);
 
-    if (
-      inputTokens !== undefined ||
+    const hasUsage = inputTokens !== undefined ||
       cacheReadTokens !== undefined ||
       cacheWriteTokens !== undefined ||
-      outputTokens !== undefined
-    ) {
+      outputTokens !== undefined;
+    if (hasUsage || ctx.extractAuditDetails) {
       const usage: JsonObject = {};
       if (inputTokens !== undefined) usage.input_tokens = inputTokens;
       if (cacheReadTokens !== undefined) usage.cache_read_tokens = cacheReadTokens;
@@ -115,8 +115,8 @@ export function parseAntigravityTranscriptRecord(
 
       out.push({
         provider: 'antigravity',
-        category: 'usage_point',
-        eventType: 'planner_response',
+        category: hasUsage ? 'usage_point' : 'runtime_evidence',
+        eventType: hasUsage ? 'planner_response' : 'audit_unmeasured_request',
         nativeIds: compactIds({
           ...baseIds,
           ...(ctx.currentTurnId ? { turnId: ctx.currentTurnId } : {}),
@@ -126,6 +126,7 @@ export function parseAntigravityTranscriptRecord(
         position,
         payload: {
           usage,
+          ...(ctx.extractAuditDetails && hasInvalidTokenCounters(obj, ['input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens', 'reasoning_tokens']) ? { auditUsageInvalid: true } : {}),
           ...(model ? { model } : {}),
           ...(status ? { status } : {}),
           ...(ctx.workspace ? { workspace: ctx.workspace } : {}),

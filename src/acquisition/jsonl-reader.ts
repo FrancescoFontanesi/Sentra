@@ -35,6 +35,16 @@ export interface JsonSnapshotResult {
   diagnostics: DiagnosticEvent[];
 }
 
+/** Optional bounded, filtered scan. Counters are decompressed bytes and candidate JSON lines. */
+export interface JsonlScanOptions {
+  filter: RegExp;
+  signal?: AbortSignal;
+  maxBytes: number;
+  maxLineBytes: number;
+  stats: { bytesRead: number; candidates: number; parsed: number; stopReason?: 'cancelled' | 'byte_limit' | 'line_limit' | 'incomplete_trailing_line' | 'diagnostic_limit' };
+  onChunk?: () => void;
+}
+
 /** In-memory cursor store separating physical path from compression-independent `logicalKey`. */
 export class SourceCursorStore {
   private readonly byPath = new Map<string, SourceCursor>();
@@ -143,7 +153,8 @@ async function consumeJsonlStream(
   initialOffset: number,
   initialLine: number,
   flagTrailingEof: boolean,
-  onRecord?: (rec: ParsedLineRecord) => void
+  onRecord?: (rec: ParsedLineRecord) => void,
+  scan?: JsonlScanOptions
 ) {
   const records: ParsedLineRecord[] = [];
   const diagnostics: DiagnosticEvent[] = [];
@@ -159,34 +170,50 @@ async function consumeJsonlStream(
       : { kind: 'byte_range', byteOffset: start, byteLength: len, lineNumber: line };
 
   const emitLine = (buf: Buffer, rawLen: number): void => {
+    if (scan?.stats.stopReason) return;
     const pos = makePos(offset, rawLen, ++lineNumber);
     offset += rawLen;
     const end = buf.length > 0 && buf[buf.length - 1] === CR ? buf.length - 1 : buf.length;
     if (end === 0) return;
     const text = buf.subarray(0, end).toString('utf8');
     if (text.trim().length === 0) return;
+    if (scan) {
+      scan.filter.lastIndex = 0;
+      if (!scan.filter.test(text)) return;
+      scan.stats.candidates++;
+    }
     try {
       const rec: ParsedLineRecord = { value: JSON.parse(text), position: pos };
+      if (scan) scan.stats.parsed++;
       if (onRecord) onRecord(rec);
       else records.push(rec);
     } catch {
       diagnostics.push(diag('warn', 'malformed_json', source, sourcePath, `Malformed JSON at line ${lineNumber}`, pos));
+      if (scan && diagnostics.length >= 1000) scan.stats.stopReason = 'diagnostic_limit';
     }
   };
 
   for await (const raw of stream) {
     const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     totalBytes += chunk.length;
+    if (scan) {
+      scan.stats.bytesRead += chunk.length;
+      scan.onChunk?.();
+      if (scan.signal?.aborted) { scan.stats.stopReason = 'cancelled'; break; }
+      if (scan.stats.bytesRead > scan.maxBytes) { scan.stats.stopReason = 'byte_limit'; break; }
+    }
     let i = 0;
     while (i < chunk.length) {
       const nl = chunk.indexOf(LF, i);
       if (nl === -1) {
         const tail = i === 0 ? chunk : chunk.subarray(i);
+        if (scan && pendingLen + tail.length > scan.maxLineBytes) { scan.stats.stopReason = 'line_limit'; break; }
         pending.push(Buffer.from(tail));
         pendingLen += tail.length;
         break;
       }
       const seg = chunk.subarray(i, nl);
+      if (scan && pendingLen + seg.length > scan.maxLineBytes) { scan.stats.stopReason = 'line_limit'; break; }
       if (pendingLen > 0) {
         pending.push(seg);
         emitLine(Buffer.concat(pending, pendingLen + seg.length), pendingLen + seg.length + 1);
@@ -197,9 +224,11 @@ async function consumeJsonlStream(
       }
       i = nl + 1;
     }
+    if (scan?.stats.stopReason) break;
   }
 
-  if (pendingLen > 0 && flagTrailingEof) {
+  if (pendingLen > 0 && scan && !scan.stats.stopReason) scan.stats.stopReason = 'incomplete_trailing_line';
+  if (pendingLen > 0 && flagTrailingEof && !scan?.stats.stopReason) {
     diagnostics.push(
       diag(
         'warn',
@@ -221,6 +250,7 @@ export async function readJsonlSource(
   options: {
     allowZstdOverride?: boolean;
     onRecord?: (record: ParsedLineRecord, sourceRef: SourceRef) => void;
+    scan?: JsonlScanOptions;
   } = {}
 ): Promise<JsonlReadResult> {
   const diagnostics: DiagnosticEvent[] = [];
@@ -317,14 +347,16 @@ export async function readJsonlSource(
         0,
         0,
         true,
-        options.onRecord ? (r) => options.onRecord!(r, ref) : undefined
+        options.onRecord ? (r) => options.onRecord!(r, ref) : undefined,
+        options.scan
       );
       diagnostics.push(...res.diagnostics);
       // node:zlib may end with 0 bytes on truncated zstd frames instead of emitting an error.
       if (size > 0 && res.totalBytes === 0) {
         diagnostics.push(diag('warn', 'zstd_truncated_or_empty', source, canonicalPath, `Non-empty archive (${size}B) yielded 0 bytes`));
       }
-      saveCursor(size, res.finalLine);
+      if (!options.scan?.stats.stopReason) saveCursor(size, res.finalLine);
+      fileStream.destroy();
       return { skippedUnchanged: false, sourceRef: ref, records: res.records, diagnostics };
     } catch (err) {
       fileStream.destroy();
@@ -355,10 +387,11 @@ export async function readJsonlSource(
       startOffset,
       startLine,
       false,
-      options.onRecord ? (r) => options.onRecord!(r, ref) : undefined
+      options.onRecord ? (r) => options.onRecord!(r, ref) : undefined,
+      options.scan
     );
     diagnostics.push(...res.diagnostics);
-    saveCursor(res.finalOffset, res.finalLine);
+    if (!options.scan?.stats.stopReason) saveCursor(res.finalOffset, res.finalLine);
     return { skippedUnchanged: false, sourceRef: ref, records: res.records, diagnostics };
   } catch (err) {
     diagnostics.push(diag('warn', 'source_unreadable', source, canonicalPath, `JSONL read failed (${(err as NodeJS.ErrnoException).code ?? 'READ_ERROR'})`));

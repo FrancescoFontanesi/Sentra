@@ -4,6 +4,18 @@ import { computeFootprintSummary, computeOverlaps } from './analyze.js';
 import { collectAntigravityAudit } from './collect-antigravity.js';
 import { collectClaudeAudit, collectCodexAudit, type CollectedProviderData } from './collect.js';
 import { sanitizeDisplayPath, sanitizeUntrustedScalar } from './readers.js';
+import type { ContextOptimizationReport } from './context.js';
+export { buildContextOptimizationReport } from './context.js';
+export type { ContextOptimizationReport } from './context.js';
+export { buildCompactAuditReport, formatCompactAuditReportMarkdown } from './compact.js';
+export type { CompactAuditReport } from './compact.js';
+import { componentCosts, configuredStartup, estimateInitialContext, macroRows } from './estimate.js';
+import { collectCodexContext } from './codex-context.js';
+import { collectAntigravityContext } from './antigravity-context.js';
+import { collectClaudeContext } from './claude-context.js';
+import { collectCodexApps } from './codex-apps.js';
+import { projectRecent, recentMarkdown, startupMarkdown, appsMarkdown, configuredMarkdown, usageSummaryMarkdown } from './compact.js';
+import { scanRecentUtilization } from './recent.js';
 import {
   AUDIT_REPORT_SCHEMA_VERSION,
   type AuditOptions,
@@ -57,6 +69,7 @@ function finalizeProviderSection(data: CollectedProviderData): ProviderAuditSect
     footprint,
     overlaps,
     runtime: data.runtime,
+    initialContext: estimateInitialContext(data),
     coverage: {
       staticStatus,
       runtimeStatus,
@@ -69,7 +82,7 @@ function finalizeProviderSection(data: CollectedProviderData): ProviderAuditSect
 }
 
 /**
- * Runs a single, independent, strictly read-only on-demand Harness Audit for Codex and/or Claude Code.
+ * Runs a single on-demand Harness Audit. Sentra changes no configuration; native CLIs may update their own logs and caches.
  * All ephemeral acquisition cursors and internal content hashes are discarded before returning.
  */
 export async function runHarnessAudit(options: AuditOptions = {}): Promise<HarnessAuditReport> {
@@ -80,6 +93,7 @@ export async function runHarnessAudit(options: AuditOptions = {}): Promise<Harne
   const auditedAt = new Date(nowMs).toISOString();
 
   const results: Partial<Record<ProviderId, ProviderAuditSection>> = {};
+  const inputs: Partial<Record<ProviderId, CollectedProviderData>> = {};
   await Promise.all(
     providers.map(async (p) => {
       const collected =
@@ -88,9 +102,48 @@ export async function runHarnessAudit(options: AuditOptions = {}): Promise<Harne
           : p === 'antigravity'
             ? await collectAntigravityAudit(options)
             : await collectClaudeAudit(options);
+      inputs[p] = collected;
       results[p] = finalizeProviderSection(collected);
     })
   );
+
+  // Bound simultaneous scan state to one provider; collection and original runtime selection stay independent.
+  for (const provider of providers) {
+    const section = results[provider]!;
+    const recent = await scanRecentUtilization(provider, options, section);
+    section.recentUtilization = recent;
+    const input = inputs[provider];
+    if (!input) continue;
+    if (provider === 'codex') section.codexApps = await collectCodexApps(options, recent, input.codexAppsConfig);
+    const hasUsage = recent.items.some(item => item.kind === 'skill');
+    const unmatched = new Set(hasUsage ? projectRecent(section)?.unmatchedComponentIds : []);
+    const apps = section.codexApps;
+    section.configuredStartup = configuredStartup(input, apps?.status === 'cached' ? apps.estimatedTokens : null, unmatched);
+    const native = provider === 'claude' ? await collectClaudeContext(options, section, input.claudeCountTokensUrl) :
+      provider === 'antigravity' ? await collectAntigravityContext(options, section) :
+      await collectCodexContext(options, section, input.configuredModel);
+    if (native) {
+      const review = native.rows.find(row => row.category === 'skills')?.components.filter(entry => unmatched.has(entry.componentId)) ?? [];
+      if (review.length) native.review = {
+        componentIds: review.map(entry => entry.componentId),
+        estimatedTokens: review.reduce((sum, entry) => sum + entry.estimatedTokens, 0),
+      };
+      section.configuredStartup = native;
+    } else {
+      section.configuredStartup.limitations.push('Native ' + provider + ' context unavailable. Showing local-file estimates only.');
+    }
+    section.configuredStartup.rows = macroRows(section.configuredStartup.rows);
+    const startup = section.runtime.codexStartup;
+    // Recorded line sizes are comparable only with the local-file estimate; a native catalog has its own review figure.
+    if (startup?.linked.length && hasUsage && section.configuredStartup.source === 'local_files') {
+      const current = new Set(section.configuredStartup.rows.find(row => row.category === 'skills')?.components.map(c => c.componentId));
+      const review = startup.linked.filter(entry => unmatched.has(entry.componentId) && current.has(entry.componentId));
+      startup.reviewScenario = {
+        componentIds: review.map(entry => entry.componentId),
+        estimatedTokens: Math.ceil(review.reduce((total, entry) => total + entry.codePoints, 0) / 4),
+      };
+    }
+  }
 
   return {
     schemaVersion: AUDIT_REPORT_SCHEMA_VERSION,
@@ -112,7 +165,59 @@ export async function runHarnessAudit(options: AuditOptions = {}): Promise<Harne
 }
 
 export function formatAuditReportJson(report: HarnessAuditReport): string {
-  return JSON.stringify(report, null, 2) + '\n';
+  // Profiling describes this execution, not audit evidence; exclude it from reproducible exports.
+  return JSON.stringify(report, function (key, value) {
+    if (key === 'initialContext' && value && this.configuredStartup) {
+      return { supersededBy: 'configuredStartup (inventory heuristic only; do not use its totals)', ...value };
+    }
+    return key === 'recentUtilization' && value ? projectRecent(this) : value;
+  }, 2) + '\n';
+}
+
+/** Additional WS1 view. The original JSON/Markdown exports and their section structure stay available. */
+export function formatContextOptimizationReportMarkdown(report: ContextOptimizationReport): string {
+  const lines = ['# Sentra Context Optimization Report', '',
+    '> Read-only, on-demand evidence. Bytes are not loaded tokens. N/A is not zero. No changes are executed.', '',
+    `Audit: ${mdCode(report.auditedAt)} · Schema: ${mdCode(report.schemaVersion)}`, ''];
+  const number = (value: number | null | undefined, unit: string) => value === null || value === undefined ? 'N/A' : `${value} ${unit}`;
+  for (const section of report.providers) {
+    const c = section.context;
+    lines.push(`## ${mdCode(section.provider)}`, '', '### 01 / Context Overview', '',
+      `- Session: ${mdCode(c?.sessionId ?? section.runtime.sessionId)} · Model: ${mdCode(c?.model)} · Selection: ${mdCode(section.runtime.selectionReason)} · Workspace: ${mdCode(section.runtime.workspaceMatch)} · Ambiguous: ${section.runtime.ambiguous}`,
+      `- Last direct input: ${number(c?.currentInputTokens, 'tokens')} · Observed at: ${mdCode(c?.observedAt)} · Provenance: ${mdCode(c?.source)}`,
+      `- Capacity: ${number(c?.capacityTokens, 'tokens')} (${c?.capacitySource ?? 'unavailable'}) · Occupancy: ${number(c?.occupancyPercent, '%')} · Latest recorded inference: ${c?.isCurrent ?? false}`,
+      `- Native Codex last total: ${number(c?.native?.usedTokens, 'tokens')} · Native window: ${number(c?.native?.windowTokens, 'tokens')} · Status remaining: ${number(c?.native?.remainingPercent, '%')} · Native observed at: ${mdCode(c?.native?.observedAt)} · Latest recorded: ${c?.native?.isCurrent ?? false}`,
+      `- Native source: ${mdCode(c?.native?.source)} · Model at measurement: ${mdCode(c?.native?.model)} · Producer version: ${mdCode(c?.native?.producerVersion)}.`,
+      '- Native status and Observatory direct input use different numerators; neither is cumulative session usage.',
+      `- Availability: ${mdCode(c?.availability ?? 'unavailable')} · Limits: ${(c?.limitations ?? ['no_session_context']).map(mdCode).join(', ')}`,
+      '', '### 02 / Context Breakdown', '', '| Category | Tokens | Provenance | Evidence / limits |', '|---|---:|---|---|');
+    for (const row of section.breakdown) lines.push(`| ${mdCode(row.category)} | ${number(row.tokens, 'tokens')} | ${row.provenance}${row.partial ? ' / partial' : ''} ${mdCode(row.basis)} | ${mdCell(row.evidence.join(' '))} |`);
+    lines.push(`Counted initial partial subtotal: ${number(section.initialContext?.subtotalTokens, 'tokens')} (${mdCode(section.initialContext?.method)}). Not empirically calibrated; not current occupancy or guaranteed savings.`);
+    const fp = section.footprint;
+    lines.push('', '### 03 / Harness Footprint', '',
+      `- Static filesystem: ${fp.staticFilesystem.uniqueFileBytes} B (${fp.staticFilesystem.provenance}); physical files deduplicated by canonical path.`,
+      `- Declared: ${fp.declaredConfiguration.totalComponents} components; skills ${fp.declaredConfiguration.skillDefinitionsUtf8Bytes} UTF-8 B; agents ${fp.declaredConfiguration.agentDefinitionsUtf8Bytes} UTF-8 B (${fp.declaredConfiguration.provenance}).`,
+      `- Instructions by scope (not simultaneously loaded): ${mdCode(JSON.stringify(fp.declaredConfiguration.instructionFilesUtf8BytesByScope))}.`,
+      `- Runtime JSON footprint (${fp.observedRuntime.provenance}): system ${number(fp.observedRuntime.systemBlocksLatestBytes?.total ?? fp.observedRuntime.codexBaseInstructionsBytes, 'B')}; tool shape ${number(fp.observedRuntime.singleShapeToolsBytes?.latest ?? fp.observedRuntime.codexAdditionalToolsSchemaBytes, 'B')}.`,
+      '- Axes are independent, incomplete where indicated, and must not be added together or converted into tokens.',
+      '', '### 04 / Audited Session Utilization', '',
+      `- Interval: ${mdCode(section.runtime.timeRange?.firstObservedAt)} → ${mdCode(section.runtime.timeRange?.lastObservedAt)} · Runtime coverage: ${mdCode(section.coverage.runtimeStatus)} · Files read: ${section.runtime.filesRead}`,
+      `- Exposed tools: ${section.runtime.exposedTools.length}; invoked tools: ${section.runtime.invokedTools.length}; hook summaries: ${section.runtime.hookExecutions.length}; subagent summaries: ${section.runtime.executedSubagents.length}.`,
+      '- Not observed in this session does not mean unused. This section is limited to the audited session; Recent Utilization is a separate window.');
+    for (const tool of section.runtime.invokedTools) lines.push(`- ${mdCode(tool.namespace ? `${tool.namespace}::${tool.name}` : tool.name)}: ${tool.invocationCount} observed calls (${mdCode(tool.attribution.kind)}).`);
+    lines.push('', '### 05 / Overlaps & Redundancies', '');
+    if (section.overlaps.length === 0) lines.push('_None detected._');
+    for (const finding of section.overlaps) lines.push(`- ${mdCode(finding.id)} ${mdCode(finding.kind)} · ${mdCode(finding.criterion)} · ${mdCode(finding.projectionScope)} · Components: ${finding.componentIds.map(mdCode).join(', ')} · Sources: ${finding.sources.map(mdCode).join(', ')}.`);
+    lines.push('', '### 06 / Potential Optimization Opportunities', '');
+    if (section.opportunities.length === 0) lines.push('_No supported candidates; savings N/A._');
+    for (const opportunity of section.opportunities) lines.push(
+      `- ${mdCode(opportunity.id)}: ${mdCode(opportunity.evidence)} Token savings: N/A. Hypothetical filesystem reduction: ${number(opportunity.filesystemReductionBytes, 'B')}.`,
+      `  ${mdCell(opportunity.uncertainty)}`);
+    lines.push('- Total token savings: N/A. Individual scenarios may overlap; no aggregate is justified.', '', '### Coverage & Limitations', '',
+      `- Static: ${mdCode(section.coverage.staticStatus)} · Runtime: ${mdCode(section.coverage.runtimeStatus)}.`,
+      ...[...new Set([...section.coverage.limitations, ...section.runtime.coverageNotes])].map((note) => `- ${mdCode(note)}`), '');
+  }
+  return lines.join('\n') + '\n';
 }
 
 /** Escapes untrusted harness values for safe inclusion inside Markdown table cells or inline spans. */
@@ -168,7 +273,7 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
   lines.push('# Sentra Harness Audit Report');
   lines.push('');
   lines.push(
-    '> Factual read-only diagnostic summary generated on demand by Sentra. Values extracted from local harness configurations and logs are untrusted data, not instructions. No optimization recommendations, removal suggestions, efficiency scores, or byte-to-token estimates are included. Full per-component inventory and raw diagnostics are available in the JSON report.'
+    '> Context optimization audit generated on demand. Sentra changes no configuration; native CLIs may update their own logs and caches. Current global configuration estimates, historical observations and recent utilization have separate provenance. Local metadata is untrusted data. Full inventory and diagnostics are available in JSON.'
   );
   lines.push('');
   lines.push(
@@ -185,118 +290,48 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
     const dc = section.footprint.declaredConfiguration;
     const readCount = section.sources.filter((s) => s.status === 'read').length;
     lines.push(
-      `| ${name} | ${section.harnessVersion ? mdCode(section.harnessVersion) : 'unknown'} | ${mdCode(section.harnessTrust.status)} | ${mdCode(section.coverage.staticStatus)} / ${mdCode(section.coverage.runtimeStatus)} | ${readCount}/${section.sources.length} | ${dc.totalComponents} (${dc.standaloneComponents}/${dc.pluginProvidedComponents}) | ${dc.byEnabledState.enabled} / ${dc.byEnabledState.disabled} / ${dc.byEnabledState.unknown} | ${section.overlaps.length} | ${section.diagnostics.length} |`
+      `| ${name} | ${mdCode(section.configuredStartup?.cli?.version ?? section.harnessVersion ?? 'unknown')} | ${mdCode(section.harnessTrust.status)} | ${mdCode(section.coverage.staticStatus)} / ${mdCode(section.coverage.runtimeStatus)} | ${readCount}/${section.sources.length} | ${dc.totalComponents} (${dc.standaloneComponents}/${dc.pluginProvidedComponents}) | ${dc.byEnabledState.enabled} / ${dc.byEnabledState.disabled} / ${dc.byEnabledState.unknown} | ${section.overlaps.length} | ${section.diagnostics.length} |`
     );
-  }
-  lines.push('');
-
-  // Aggregated cardinalities by category and scope
-  const allCategories = [...new Set(activeSections.flatMap(({ section }) => Object.keys(section.footprint.declaredConfiguration.byCategory)))].sort();
-  if (allCategories.length > 0) {
-    lines.push(`| Category | ${activeSections.map((s) => s.name).join(' | ')} |`);
-    lines.push(`|---|${activeSections.map(() => '---:').join('|')}|`);
-    for (const cat of allCategories) {
-      lines.push(`| ${mdCode(cat)} | ${activeSections.map(({ section }) => section.footprint.declaredConfiguration.byCategory[cat] ?? 0).join(' | ')} |`);
-    }
-    lines.push('');
-  }
-
-  const allScopes = [...new Set(activeSections.flatMap(({ section }) => Object.keys(section.footprint.declaredConfiguration.byScope)))].sort();
-  if (allScopes.length > 0) {
-    lines.push(`| Scope | ${activeSections.map((s) => s.name).join(' | ')} |`);
-    lines.push(`|---|${activeSections.map(() => '---:').join('|')}|`);
-    for (const sc of allScopes) {
-      lines.push(`| ${mdCode(sc)} | ${activeSections.map(({ section }) => section.footprint.declaredConfiguration.byScope[sc] ?? 0).join(' | ')} |`);
-    }
-    lines.push('');
-  }
-
-  for (const { name, section } of activeSections) {
-    lines.push(`- **${name} config roots:** ${section.configRoots.map(mdCode).join(', ') || 'none'}`);
   }
   lines.push('');
 
   // ── 02 / Context Footprint ──
   lines.push('## 02 / Context Footprint');
-  lines.push('');
-  lines.push('_Three strictly separated measurement axes. Byte counts are never converted into token estimates._');
-  lines.push('');
-
-  lines.push('### Static Filesystem (`bytes`)');
-  lines.push('');
-  lines.push('| Provider | Provenance | Unique Files | Unique File Bytes | Unique UTF-8 | Skill Main | Skill Companions | Symlinks (External) |');
-  lines.push('|---|---|---:|---:|---:|---:|---:|---:|');
-  for (const { name, section } of activeSections) {
-    const sf = section.footprint.staticFilesystem;
-    lines.push(
-      `| ${name} | ${mdCode(sf.provenance)} | ${sf.uniqueFilesCount} | ${formatBytes(sf.uniqueFileBytes)} | ${formatBytes(sf.uniqueUtf8Bytes)} | ${formatBytes(sf.skillMainDefinitionBytes)} | ${formatBytes(sf.skillCompanionFilesBytes)} | ${sf.symlinkEntriesCount} (${sf.externalSymlinkCount}) |`
-    );
+  for (const { section } of activeSections) {
+    if (section.configuredStartup) lines.push(...configuredMarkdown(section.configuredStartup,
+      { inventory: section.inventory, recent: projectRecent(section) }));
+    if (section.codexApps) lines.push(...appsMarkdown(section.codexApps));
   }
-  lines.push('');
-
-  lines.push('### Declared Configuration (`count_and_utf8_bytes`)');
-  lines.push('');
-  lines.push('| Provider | Provenance | Skill Defs UTF-8 | Agent Defs UTF-8 | Instruction UTF-8 by Scope (not assumed simultaneously loaded) |');
-  lines.push('|---|---|---:|---:|---|');
-  for (const { name, section } of activeSections) {
-    const dc = section.footprint.declaredConfiguration;
-    const instrScopes = Object.entries(dc.instructionFilesUtf8BytesByScope)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([sc, b]) => `${sc}=${formatBytes(b)}`)
-      .join(', ');
-    lines.push(
-      `| ${name} | ${mdCode(dc.provenance)} | ${formatBytes(dc.skillDefinitionsUtf8Bytes)} | ${formatBytes(dc.agentDefinitionsUtf8Bytes)} | ${instrScopes || '—'} |`
-    );
-  }
-  lines.push('');
-
-  lines.push('### Observed Runtime (`serialized_json_utf8_bytes`)');
-  lines.push('');
-  for (const { name, section } of activeSections) {
-    const rt = section.footprint.observedRuntime;
-    if (rt.provenance === 'unavailable') {
-      lines.push(`- **${name}** (${mdCode('unavailable')}): no runtime schema/system byte observations available. Token attribution: ${mdCode(rt.tokenAttribution.status)}.`);
-      continue;
-    }
-    const rtParts: string[] = [];
-    if (rt.distinctShapesCount !== undefined) rtParts.push(`shapes=${rt.distinctShapesCount}`);
-    if (rt.totalApiRequestsObserved !== undefined) rtParts.push(`API req=${rt.totalApiRequestsObserved}`);
-    if (rt.exposedToolsLatestCount !== undefined) {
-      rtParts.push(
-        `latest exposed tools=${rt.exposedToolsLatestCount} (eager=${rt.exposedToolsEagerCount ?? 0}, deferred=${rt.exposedToolsDeferredCount ?? 0}, placeholder=${rt.exposedToolsPlaceholderCount ?? 0}, unknown=${rt.exposedToolsUnknownModeCount ?? 0})`
-      );
-    }
-    if (rt.singleShapeToolsBytes) {
-      rtParts.push(`single-shape tools min/max/latest=${formatBytes(rt.singleShapeToolsBytes.min)} / ${formatBytes(rt.singleShapeToolsBytes.max)} / ${formatBytes(rt.singleShapeToolsBytes.latest)}`);
-    }
-    if (rt.derivedCumulativeToolsExposureBytes) {
-      rtParts.push(`derived cumulative tools exposure=${formatBytes(rt.derivedCumulativeToolsExposureBytes.value)} across ${rt.derivedCumulativeToolsExposureBytes.matchedRequestsCount} matched req (provenance: derived)`);
-    }
-    if (rt.systemBlocksLatestBytes) {
-      rtParts.push(`latest system blocks=${formatBytes(rt.systemBlocksLatestBytes.total)} (${rt.systemBlocksLatestBytes.blockCount} blocks)`);
-    }
-    if (rt.codexAdditionalToolsCount !== undefined) {
-      rtParts.push(`additional tools=${rt.codexAdditionalToolsCount} (${formatBytes(rt.codexAdditionalToolsSchemaBytes)})`);
-    }
-    if (rt.codexBaseInstructionsBytes !== undefined) {
-      rtParts.push(`base instructions=${formatBytes(rt.codexBaseInstructionsBytes)}`);
-    }
-    lines.push(
-      `- **${name}** (${mdCode(rt.provenance)}): ${rtParts.join('; ')}. Serialized JSON bytes are not exact raw API payload sizes. Token attribution: ${mdCode(rt.tokenAttribution.status)}.`
-    );
-  }
-  lines.push('');
+  lines.push('_Byte footprints (static, declared, runtime) are in the JSON report; bytes are not tokens._', '');
 
   // ── 03 / Runtime Exposure & Utilization ──
   lines.push('## 03 / Runtime Exposure & Utilization');
   lines.push('');
-  lines.push('_Scoped to the single observed session per provider. Exposed tools without observed invocations in this session are not classified as unused or unnecessary._');
+  lines.push('_Runtime exposure is scoped to the single observed session per provider. Exposed tools without observed invocations in this session are not classified as unused or unnecessary._');
   lines.push('');
 
   for (const { name, section } of activeSections) {
     const rt = section.runtime;
     lines.push(`### ${name}`);
     lines.push('');
+    // Recorded session figures compete with a native measurement, so they only back up the local estimate.
+    const local = !section.configuredStartup || section.configuredStartup.source === 'local_files';
+    if (local) {
+      const first = rt.context?.firstObservedInput;
+      lines.push('#### Historical observations', '');
+      if (rt.codexStartup) {
+        const baseline = rt.codexStartup;
+        lines.push('- **First observed input across workspaces (candidate):** ' + mdCode(baseline.inputTokens) +
+          ' tokens / ' + mdCode(baseline.model) + ' / ' + mdCode(baseline.sessionId) + ' / ' + new Date(baseline.observedAt).toISOString());
+        lines.push(...startupMarkdown(baseline));
+      } else if (section.provider === 'codex') {
+        lines.push('- **First observed input across workspaces:** N/A (no valid primary session in the scanned window).');
+      } else {
+        lines.push('- **First observed input (candidate, unverified):** ' + mdCode(first?.tokens?.input ?? 'N/A') + ' tokens');
+      }
+    }
+    lines.push(...usageSummaryMarkdown(section.configuredStartup, projectRecent(section)));
+    lines.push('#### Audited session', '');
     const metaParts = [
       `status=${mdCode(rt.status)}`,
       `selection=${mdCode(rt.selectionReason)}`,
@@ -317,83 +352,12 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
       continue;
     }
 
-    // Merge exposed + invoked tools into one compact table by tool key
-    const toolMap = new Map<
-      string,
-      {
-        label: string;
-        modes: string[];
-        shapes?: number;
-        requests?: number;
-        latestBytes?: number;
-        invocations: number;
-        crossCheck?: boolean;
-        attribution: string;
-        exposed: boolean;
-      }
-    >();
-
-    for (const t of rt.exposedTools) {
-      const label = t.namespace ? `${t.namespace}::${t.name}` : t.name;
-      toolMap.set(label, {
-        label,
-        modes: t.loadingModes,
-        shapes: t.exposedInShapeCount,
-        requests: t.exposedInRequestCount,
-        latestBytes: t.definitionBytes?.latest,
-        invocations: 0,
-        attribution: formatAttribution(t.attribution),
-        exposed: true,
-      });
-    }
-    for (const t of rt.invokedTools) {
-      const label = t.namespace ? `${t.namespace}::${t.name}` : t.name;
-      const existing = toolMap.get(label);
-      if (existing) {
-        existing.invocations = t.invocationCount;
-        existing.crossCheck = t.inToolsUsedCrossCheck;
-        if (existing.attribution === 'unattributed') existing.attribution = formatAttribution(t.attribution);
-      } else {
-        toolMap.set(label, {
-          label,
-          modes: [],
-          invocations: t.invocationCount,
-          crossCheck: t.inToolsUsedCrossCheck,
-          attribution: formatAttribution(t.attribution),
-          exposed: false,
-        });
-      }
-    }
-
-    const mergedTools = [...toolMap.values()].sort(
-      (a, b) =>
-        (b.invocations > 0 ? 1 : 0) - (a.invocations > 0 ? 1 : 0) ||
-        (b.latestBytes ?? -1) - (a.latestBytes ?? -1) ||
-        (b.requests ?? -1) - (a.requests ?? -1) ||
-        a.label.localeCompare(b.label)
-    );
-
-    const exposedCount = rt.exposedTools.length;
-    const invokedCount = rt.invokedTools.length;
-    const totalInvocations = rt.invokedTools.reduce((acc, t) => acc + t.invocationCount, 0);
-    const exposedNotInvoked = mergedTools.filter((t) => t.exposed && t.invocations === 0).length;
-    const unattributedCount = mergedTools.filter((t) => t.attribution === 'unattributed').length;
-    const repeatedExposed = mergedTools.filter((t) => (t.requests ?? 0) > 1 || (t.shapes ?? 0) > 1).length;
-
-    lines.push(
-      `- **Summary:** exposed=${exposedCount} (repeated=${repeatedExposed}, without observed invocations=${exposedNotInvoked}), invoked=${invokedCount} (${totalInvocations} deduplicated calls), unattributed=${unattributedCount}, hooks=${rt.hookExecutions.length}, subagents=${rt.executedSubagents.length}.`
-    );
-
-    if (mergedTools.length > 0) {
-      lines.push('');
-      lines.push('| Tool | Modes | Shapes | Req | Latest Bytes | Invocations | Attribution |');
-      lines.push('|---|---|---:|---:|---:|---:|---|');
-      for (const t of mergedTools) {
-        lines.push(
-          `| ${mdCode(t.label)} | ${t.modes.length > 0 ? t.modes.map(mdCode).join(', ') : '—'} | ${t.shapes ?? '—'} | ${t.requests ?? '—'} | ${formatBytes(t.latestBytes)} | ${t.invocations} | ${mdCell(t.attribution)} |`
-        );
-      }
-    }
+    const label = (t: { namespace?: string; name: string }) => t.namespace ? `${t.namespace}::${t.name}` : t.name;
+    const invoked = [...rt.invokedTools].sort((a, b) => b.invocationCount - a.invocationCount || label(a).localeCompare(label(b)));
+    if (invoked.length) lines.push(`- **Invoked:** ${invoked.map((t) => `${mdCode(label(t))} ${t.invocationCount}`).join(', ')}`);
+    const called = new Set(invoked.map(label));
+    const idle = rt.exposedTools.filter((t) => !t.loadingModes.includes('placeholder') && !called.has(label(t))).map(label).sort();
+    if (idle.length) lines.push(`- **Exposed, not invoked in this session:** ${idle.map(mdCode).join(', ')}`);
 
     if (rt.hookExecutions.length > 0) {
       lines.push('');
@@ -412,81 +376,28 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
   // ── 04 / Structural Findings ──
   lines.push('## 04 / Structural Findings');
   lines.push('');
-  lines.push('_Deterministic structural overlaps across the 5 canonical classes. Structural equivalence or collision is factual evidence, not confirmed waste._');
-  lines.push('');
-  const allOverlaps = activeSections.flatMap(({ name, section }) =>
-    section.overlaps.map((o) => ({ providerName: name, overlap: o }))
-  );
-  if (allOverlaps.length === 0) {
-    lines.push('_None detected._');
-  } else {
-    lines.push('| Provider | Kind | Category | Criterion | Projection | Components | Sources | Note |');
-    lines.push('|---|---|---|---|---|---|---|---|');
-    for (const { providerName, overlap: o } of allOverlaps) {
-      lines.push(
-        `| ${providerName} | ${mdCode(o.kind)} | ${mdCell(o.category)} | ${mdCode(o.criterion)} | ${mdCode(o.projectionScope)} | ${o.componentIds.map(mdCode).join(', ')} | ${o.sources.map(mdCode).join(', ')} | ${mdCell(o.note)} |`
-      );
+  const overlapLines = new Set<string>();
+  for (const { section } of activeSections) {
+    const byId = new Map(section.inventory.map((c) => [c.id, c]));
+    for (const o of section.overlaps) {
+      const names = [...new Set(o.componentIds.map((id) => byId.get(id)?.name ?? id))];
+      overlapLines.add(`- ${mdCode(o.kind)} (${mdCell(o.category)}): ${names.map(mdCode).join(', ')} — ${o.sources.map(mdCode).join(', ')}`);
     }
   }
-  lines.push('');
+  lines.push(...(overlapLines.size ? overlapLines : ['_None detected._']), '');
 
   // ── 05 / Relevant Components ──
   lines.push('## 05 / Relevant Components');
   lines.push('');
-  const totalInventoryCount = activeSections.reduce((acc, { section }) => acc + section.inventory.length, 0);
-  const relevantRows: Array<{
-    providerName: string;
-    id: string;
-    category: string;
-    name: string;
-    scope: string;
-    state: string;
-    bytes: string;
-    reasons: string;
-    source: string;
-  }> = [];
-
-  for (const { name: providerName, section } of activeSections) {
-    const overlapIds = new Set<string>(section.overlaps.flatMap((o) => o.componentIds));
-    for (const c of section.inventory) {
-      const reasons: string[] = [];
-      if (overlapIds.has(c.id)) reasons.push('overlap');
-      if (c.lifecycle.exposedToModel !== 'not_observed' && c.lifecycle.exposedToModel !== 'unknown') {
-        reasons.push(`exposed:${c.lifecycle.exposedToModel}`);
-      }
-      if (c.lifecycle.invokedInRuntime === 'observed') reasons.push('invoked');
-      if (c.category === 'mcp_server' || c.category === 'instruction_file' || c.category === 'provider_routing') {
-        reasons.push('core_surface');
-      }
-      if (reasons.length === 0) continue;
-
-      relevantRows.push({
-        providerName,
-        id: c.id,
-        category: c.category,
-        name: c.name,
-        scope: c.scope,
-        state: `${c.lifecycle.enabled}/${c.lifecycle.exposedToModel}/${c.lifecycle.invokedInRuntime}`,
-        bytes: formatBytes(c.footprint.runtimeSchemaBytes ?? c.footprint.staticFileBytes),
-        reasons: reasons.join(', '),
-        source: c.sourcePath,
-      });
-    }
-  }
-
-  lines.push(
-    `_Selective subset directly linked to overlaps, runtime exposure/invocation, or core context surfaces (MCP servers, instructions, routing): **${relevantRows.length} of ${totalInventoryCount}** total components. Full inventory is in the JSON report._`
-  );
-  lines.push('');
-  if (relevantRows.length === 0) {
-    lines.push('_No relevant components matched selection criteria._');
+  lines.push('_MCP servers, routing and instruction files. Project files load in real sessions but are outside the startup subtotal. Full inventory is in the JSON report._', '');
+  const surfaces = activeSections.flatMap(({ section }) => section.inventory
+    .filter((c) => c.category === 'mcp_server' || c.category === 'instruction_file' || c.category === 'provider_routing'));
+  if (surfaces.length === 0) {
+    lines.push('_None found._');
   } else {
-    lines.push('| Provider | ID | Category | Name | Scope | State (En/Exp/Inv) | Bytes | Signal | Source |');
-    lines.push('|---|---|---|---|---|---|---:|---|---|');
-    for (const r of relevantRows) {
-      lines.push(
-        `| ${r.providerName} | ${mdCode(r.id)} | ${mdCell(r.category)} | ${mdCell(r.name)} | ${mdCell(r.scope)} | ${mdCell(r.state)} | ${r.bytes} | ${mdCell(r.reasons)} | ${mdCode(r.source)} |`
-      );
+    lines.push('| Name | Category | Scope | State (En/Inv) | Bytes | Source |', '|---|---|---|---|---:|---|');
+    for (const c of surfaces) {
+      lines.push(`| ${mdCell(c.name)} | ${mdCell(c.category)} | ${mdCell(c.scope)} | ${mdCell(`${c.lifecycle.enabled}/${c.lifecycle.invokedInRuntime}`)} | ${formatBytes(c.footprint.runtimeSchemaBytes ?? c.footprint.staticFileBytes)} | ${mdCode(c.sourcePath)} |`);
     }
   }
   lines.push('');
@@ -506,7 +417,7 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
       const existing = diagGroups.get(key);
       if (existing) {
         existing.count += 1;
-        if (d.sourcePath && existing.samples.length < 3 && !existing.samples.includes(d.sourcePath)) {
+        if (d.sourcePath && existing.samples.length < 1 && !existing.samples.includes(d.sourcePath)) {
           existing.samples.push(d.sourcePath);
         }
       } else {
@@ -528,7 +439,7 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
   if (sortedDiags.length > 0) {
     lines.push('### Diagnostics (Aggregated)');
     lines.push('');
-    lines.push('| Provider | Severity | Code | Count | Sample Sources (up to 3) | Representative Message |');
+    lines.push('| Provider | Severity | Code | Count | Sample Source | Representative Message |');
     lines.push('|---|---|---|---:|---|---|');
     for (const g of sortedDiags) {
       const sampleText = g.samples.length > 0 ? g.samples.map(mdCode).join(', ') : '—';
@@ -541,8 +452,10 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
 
   lines.push('### Limitations & Coverage Notes');
   lines.push('');
+  let gaps = 0;
   for (const { name, section } of activeSections) {
-    const notes = [...new Set([...section.coverage.limitations, ...section.runtime.coverageNotes])];
+    // Parser notes stay in JSON; only gaps that change what was read belong here.
+    const notes: string[] = [];
     if (section.coverage.missingSources.length > 0) {
       notes.push(`Missing expected sources (${section.coverage.missingSources.length}): ${section.coverage.missingSources.join(', ')}`);
     }
@@ -550,10 +463,13 @@ export function formatAuditReportMarkdown(report: HarnessAuditReport): string {
       notes.push(`Unsupported formats: ${section.coverage.unsupportedFormats.join(', ')}`);
     }
     if (notes.length === 0) continue;
+    gaps += notes.length;
     lines.push(`**${name}:**`);
     for (const n of notes) lines.push(`- ${mdCell(n)}`);
     lines.push('');
   }
+
+  if (!gaps) lines.push('_No missing or unsupported sources. Parser notes are in the JSON report._', '');
 
   return lines.join('\n');
 }

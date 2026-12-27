@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { readJsonlSource, SourceCursorStore } from '../acquisition/jsonl-reader.js';
 import { isPathWithinRoot, normalizeFsPath, resolveCanonicalPath } from '../acquisition/paths.js';
-import { asStr, type JsonObject } from '../acquisition/types.js';
+import { asStr, type JsonObject, type ObservationEnvelope } from '../acquisition/types.js';
+import { createEmptyState } from '../core/model.js';
+import { reconcileObservations } from '../core/reconcile.js';
 import { selectAntigravitySession } from '../core/session-monitor.js';
 import { resolveAntigravityPaths } from '../providers/antigravity/discovery.js';
 import {
@@ -11,13 +13,17 @@ import {
   type AntigravityParseContext,
 } from '../providers/antigravity/parser.js';
 import type { CollectedProviderData } from './collect.js';
+import { captureAuditContext } from './context.js';
 import {
   asSafeObj,
+  inspectPathSafe,
   parseJsonSafe,
   parseYamlFrontmatter,
+  frontmatterDescription,
   readTextFileChecked,
   resolveAuthorizedRoots,
   sanitizeDisplayPath,
+  sanitizeUntrustedScalar,
   sanitizeEndpoint,
   sanitizeExecutableBasename,
   sha256Canonical,
@@ -72,11 +78,15 @@ export async function collectAntigravityAudit(
   });
   const sharedAgentsDir = normalizeFsPath(path.join(homeDir, '.agents'));
   const displayOpts = { homeDir, workspace };
+  const geminiSkills = path.join(homeDir, '.gemini', 'skills');
+  const globalInstructions = ['AGENTS.md', 'GEMINI.md'].map(name => path.join(homeDir, '.gemini', name));
+  const globalPlugins = new Set<string>();
+  let configuredModel: string | undefined;
 
   const authorizedRoots = await resolveAuthorizedRoots([
     ...roots,
     configDir,
-    sharedAgentsDir,
+    sharedAgentsDir, geminiSkills, ...globalInstructions,
     ...(workspace ? [workspace] : []),
   ]);
 
@@ -141,6 +151,7 @@ export async function collectAntigravityAudit(
     if (parsed.ok) {
       const root = asSafeObj(parsed.data);
       sources.push({ path: cliSettingsDisplay, scope: 'user', kind: 'cli_settings_json', format: 'json', status: 'read', fileBytes: cliSetRes.fileBytes });
+      if (typeof root?.model === 'string' && root.model) configuredModel = sanitizeUntrustedScalar(root.model, 80);
       const perm = asSafeObj(root?.permission) ?? asSafeObj(root?.permissions);
       permissionMode = asStr(perm?.mode) ?? asStr(perm?.defaultMode);
       if (Array.isArray(root?.trustedWorkspaces) && workspace) {
@@ -368,6 +379,7 @@ export async function collectAntigravityAudit(
         externalSymlinkTarget,
         frontmatterPresent: fm.present,
         frontmatterSupported: fm.supported,
+        ...(typeof fm.fields['disable-model-invocation'] === 'boolean' ? { disableModelInvocation: fm.fields['disable-model-invocation'] } : {}),
       };
       inventory.push({
         id: compId,
@@ -394,8 +406,12 @@ export async function collectAntigravityAudit(
         provenance: 'observed',
         details,
       });
+      const description = frontmatterDescription(res.text, fm);
       internalMeta.set(compId, {
         componentId: compId,
+        textCodePoints: [...res.text].length,
+        ...(description !== undefined
+          ? {skillMetadataCodePoints: [...(typeof fm.fields.name === 'string' ? fm.fields.name : e.name), ...description].length} : {}),
         internalContentSha256: sha256Text(res.text),
         isSymlink,
         externalSymlinkTarget,
@@ -460,6 +476,7 @@ export async function collectAntigravityAudit(
     });
     internalMeta.set(compId, {
       componentId: compId,
+      textCodePoints: [...res.text].length,
       internalContentSha256: sha256Text(res.text),
     });
   };
@@ -507,7 +524,8 @@ export async function collectAntigravityAudit(
             ? 'disabled'
             : 'enabled';
 
-      const pluginId = `antigravity:plugin:${scope}:${e.name}`;
+      const pluginId = 'antigravity:plugin:' + scope + ':' + e.name;
+      if (scope === 'user' && enabled === 'enabled') globalPlugins.add(pluginId);
       const providedMcps = await collectMcpFile(path.join(pDir, 'mcp_config.json'), 'plugin', pluginId, enabled);
       const providedHooks = await collectHooksFile(path.join(pDir, 'hooks.json'), 'plugin', 'plugin', pluginId, enabled);
       const providedSkills = await collectSkillsDir(path.join(pDir, 'skills'), 'plugin', pluginId, enabled);
@@ -561,12 +579,16 @@ export async function collectAntigravityAudit(
   };
 
   // 3. Static discovery across workspace, global config, shared ~/.agents, and builtin skills
+  for (const file of globalInstructions) await collectInstructionFile(file, 'user', 'user_global');
+  await collectSkillsDir(geminiSkills, 'user');
   await collectMcpFile(path.join(configDir, 'mcp_config.json'), 'user');
   await collectHooksFile(path.join(configDir, 'hooks.json'), 'user', 'hooks_json');
   await collectPluginsDir(path.join(configDir, 'plugins'), 'user');
   await collectSkillsDir(path.join(configDir, 'skills'), 'user');
   await collectSkillsDir(path.join(sharedAgentsDir, 'skills'), 'user');
-  await collectSkillsDir(path.join(agyDir, 'builtin', 'skills'), 'user');
+  // Both roots ship the same builtins: read only one, preferring the CLI's, to avoid false duplicates.
+  const cliBuiltin = path.join(agyCliDir, 'builtin', 'skills');
+  await collectSkillsDir(fs.existsSync(cliBuiltin) ? cliBuiltin : path.join(agyDir, 'builtin', 'skills'), 'user');
 
   if (workspace) {
     await collectInstructionFile(path.join(workspace, 'GEMINI.md'), 'workspace', 'workspace_root');
@@ -590,6 +612,46 @@ export async function collectAntigravityAudit(
       }
     }
   }
+
+  // Cached tool schemas describe local availability, not observed model exposure.
+  const cacheRoot = path.join(agyDir, 'mcp');
+  const cacheRootMeta = await inspectPathSafe(cacheRoot, authorizedRoots);
+  let cacheTotal: number | undefined;
+  if (cacheRootMeta.exists && cacheRootMeta.isDirectory && cacheRootMeta.withinAuthorizedRoot) {
+    try {
+      for (const dir of await fs.promises.readdir(cacheRoot, { withFileTypes: true })) {
+        if (!dir.isDirectory()) continue;
+        const matching = inventory.filter(c => c.category === 'mcp_server' && (c.details as McpServerDetails).serverName === dir.name);
+        if (matching.length !== 1) continue;
+        const folder = path.join(cacheRoot, dir.name);
+        const folderMeta = await inspectPathSafe(folder, authorizedRoots);
+        if (!folderMeta.withinAuthorizedRoot || !folderMeta.isDirectory) continue;
+        let count: number | undefined;
+        const seenNames = new Set<string>();
+        for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+          const res = await readTextFileChecked(path.join(folder, entry.name), authorizedRoots);
+          if (!res.ok || res.text === undefined) continue;
+          const parsed = parseJsonSafe(res.text);
+          if (!parsed.ok) continue;
+          const obj = asSafeObj(parsed.data);
+          const name = asStr(obj?.name);
+          const description = asStr(obj?.description);
+          const schema = obj?.parameters ?? obj?.input_schema ?? obj?.inputSchema;
+          if (!name || (description === undefined && schema === undefined) || seenNames.has(name)) continue;
+          seenNames.add(name);
+          const definition = { name, ...(description !== undefined ? { description } : {}), ...(schema !== undefined ? { parameters: schema } : {}) };
+          count = (count ?? 0) + [...JSON.stringify(definition)].length;
+        }
+        if (count !== undefined) {
+          const id = matching[0]!.id;
+          internalMeta.set(id, { ...internalMeta.get(id), componentId: id, localMcpCodePoints: count });
+          cacheTotal = (cacheTotal ?? 0) + count;
+        }
+      }
+    } catch { /* Missing or unreadable cache remains unknown. */ }
+  }
+  if (cacheTotal !== undefined) internalMeta.set('__local_mcp_estimate__', { componentId: '__local_mcp_estimate__', localMcpCodePoints: cacheTotal });
 
   // 4. Runtime evidence collection (`workspace_first` policy, strictly on-demand, ephemeral cursor)
   const runtime: RuntimeAuditSection = {
@@ -632,6 +694,7 @@ export async function collectAntigravityAudit(
       }
 
       const cursors = new SourceCursorStore();
+      const contextObservations: ObservationEnvelope<JsonObject>[] = [];
       for (const src of selection.sources) {
         if (src.kind !== 'transcript') continue;
         runtime.filesRead += 1;
@@ -655,6 +718,7 @@ export async function collectAntigravityAudit(
           onRecord: (rec, ref) => {
             const obsList = parseAntigravityTranscriptRecord(rec.value, ref, rec.position, ctx);
             for (const o of obsList) {
+              contextObservations.push(o);
               if (o.category === 'usage_point') {
                 const m = asStr(o.payload.model);
                 if (m) {
@@ -669,6 +733,10 @@ export async function collectAntigravityAudit(
           },
         });
       }
+
+      const contextState = createEmptyState();
+      reconcileObservations(contextState, {}, contextObservations);
+      runtime.context = captureAuditContext(contextState, selection, contextObservations, options, runtime.workspaceMatch);
 
       const invokedNames = [...invokedToolCounts.keys()].sort();
       runtime.invokedTools = invokedNames.map((name) => ({
@@ -793,6 +861,7 @@ export async function collectAntigravityAudit(
 
   return {
     provider: 'antigravity',
+    configuredModel, globalPlugins,
     configRoots,
     harnessTrust: {
       status:

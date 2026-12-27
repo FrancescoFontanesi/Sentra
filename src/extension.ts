@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ProviderId } from './acquisition/types.js';
 import { runHarnessAudit } from './auditor/report.js';
 import type { AuditOptions, HarnessAuditReport } from './auditor/types.js';
@@ -21,6 +23,13 @@ function currentWorkspacePath(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 }
 
+/** Prefer the binary the IDE actually runs: the one on PATH can be older and report a different context. */
+function bundledCli(extensionId: string, ...segments: string[]): { executable: string } | undefined {
+  const root = vscode.extensions.getExtension(extensionId)?.extensionPath;
+  const file = root && path.join(root, ...segments) + (process.platform === 'win32' ? '.exe' : '');
+  return file && fs.existsSync(file) ? { executable: file } : undefined;
+}
+
 export function activate(context: vscode.ExtensionContext): SentraExtensionHandle {
   const verifyCmd = vscode.commands.registerCommand(
     'sentra.verifyInstallation',
@@ -35,9 +44,13 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
     const merged: AuditOptions = {
       workspace: currentWorkspacePath(),
       vscodeWorkspaceTrusted: vscode.workspace.isTrusted,
+      contextCapacity: readContextCapacity(),
+      claudeContext: bundledCli('anthropic.claude-code', 'resources', 'native-binary', 'claude'),
+      codexContext: bundledCli('openai.chatgpt', 'bin', `${process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux'}-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`, 'codex'),
       ...options,
     };
     const canCoalesce =
+      !options?.signal &&
       !options?.nowMs &&
       !options?.env &&
       !options?.codexHome &&
@@ -54,6 +67,7 @@ export function activate(context: vscode.ExtensionContext): SentraExtensionHandl
           w: merged.workspace ?? null,
           t: merged.vscodeWorkspaceTrusted ?? null,
           p: merged.providers ? [...new Set(merged.providers)].sort() : null,
+          c: merged.contextCapacity,
         })
       : undefined;
     if (key && inFlightAudits.has(key)) return inFlightAudits.get(key)!;

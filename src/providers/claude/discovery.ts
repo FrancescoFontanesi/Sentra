@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readJsonlSource, readJsonSnapshot, SourceCursorStore } from '../../acquisition/jsonl-reader.js';
-import { normalizeFsPath, stripRolloutExtension, walkFilesSafe } from '../../acquisition/paths.js';
+import { discoveryEntries, normalizeFsPath, stripRolloutExtension, walkFilesSafe, type DiscoveryBudget } from '../../acquisition/paths.js';
 import type { AcquisitionBatch, DiagnosticEvent, DiscoveredSource, JsonObject, ObservationEnvelope } from '../../acquisition/types.js';
 import type { WatchTarget } from '../../acquisition/watcher.js';
 import {
@@ -14,6 +14,7 @@ import {
 } from './parser.js';
 
 export interface ClaudeDiscoveryOptions {
+  discoveryBudget?: DiscoveryBudget;
   claudeConfigDir?: string;
   claudeJsonPath?: string;
   env?: NodeJS.ProcessEnv;
@@ -48,7 +49,7 @@ export async function discoverClaudeSources(
 
   const projectsDir = normalizeFsPath(path.join(configDir, 'projects'));
   if (fs.existsSync(projectsDir)) {
-    for (const filePath of await walkFilesSafe(projectsDir, 6)) {
+    for (const filePath of await walkFilesSafe(projectsDir, 6, options.discoveryBudget)) {
       const parts = path.relative(projectsDir, filePath).split(/[\\/]+/);
       const base = parts[parts.length - 1]!;
       if (parts.length === 2 && base.endsWith('.jsonl')) {
@@ -79,7 +80,7 @@ export async function discoverClaudeSources(
   const sessionsDir = normalizeFsPath(path.join(configDir, 'sessions'));
   if (fs.existsSync(sessionsDir)) {
     try {
-      for (const e of await fs.promises.readdir(sessionsDir, { withFileTypes: true })) {
+      for await (const e of discoveryEntries(sessionsDir, options.discoveryBudget)) {
         if (e.isFile() && e.name.endsWith('.json')) {
           sources.push({
             provider: 'claude',

@@ -2,7 +2,15 @@
 
 All notable changes to **Sentra** are documented in this file.
 
-## [0.1.1] - 2026-12-03
+## [0.1.1] - 2026-12-03 (updated 2026-12-27)
+
+### Harness Auditor panel (`ADR-007`, added 2026-12-27)
+- **Initial context per provider:** the Auditor panel and its reports now show the harness context loaded before the first prompt, without sending a prompt to any model. Sources: the native zero-turn `/context` report for Claude Code, `codex debug prompt-input` for Codex, and the Antigravity CLI catalogs plus the per-category breakdown recorded in its latest conversation. Figures are partial estimates, not a measurement of a real first request.
+- **Same categories for every provider:** system prompt, system tools, MCP/app tools, agents, skills, instructions and other harness text, with `N/A` where a figure is unavailable.
+- **CLI selection:** the binaries bundled with the IDE extensions are preferred over the ones on `PATH`, which can report a different context. The report states version and path.
+- **Compact Markdown report:** one table per component with estimated tokens, recent use and origin; MCP usage grouped by server. IDs, byte footprints and parser notes remain in the JSON export.
+- **Recent utilization:** bounded scan of the latest 50 local sessions per provider.
+- **Behaviour change:** the audit now runs the provider CLIs. Sentra changes no configuration, but those CLIs may refresh their own logs, caches and bundled skills.
 
 ### Added
 - **Agentic Activity & Contextual Alerting (`PF-006`):** Replaced `04 / ATTENTION REQUIRED` in the Sidebar with `04 / AGENTIC ACTIVITY` (2-column KPI grid for `INFERENCES / TURN` and `CACHE READ / 5M`, borderless linear `CACHE READ SHARE` indicator, inline contextual alerts, and an explicit reload notice if host/webview payloads skew after an in-place same-version `.vsix` update), while distributing `context_pressure` and `quota_pressure` directly onto their source sections (`01 / CONTEXT` and `03 / SUBSCRIPTION QUOTA`). Dashboard Preventive Rules Ledger remains intact.

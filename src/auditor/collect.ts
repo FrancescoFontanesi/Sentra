@@ -23,6 +23,8 @@ import {
 } from '../providers/claude/parser.js';
 import { resolveCodexHome } from '../providers/codex/discovery.js';
 import { parseCodexRolloutRecord, type CodexParseContext } from '../providers/codex/parser.js';
+import { codexAppSettings } from './codex-apps.js';
+import { captureAuditContext } from './context.js';
 import {
   asSafeObj,
   extractInstructionReferences,
@@ -31,6 +33,7 @@ import {
   parseJsonSafe,
   parseTomlSafe,
   parseYamlFrontmatter,
+  frontmatterDescription,
   readTextFileChecked,
   resolveAuthorizedRoots,
   sanitizeDisplayPath,
@@ -66,6 +69,11 @@ import type {
 } from './types.js';
 
 export interface CollectedProviderData {
+  codexAppsConfig?: ReturnType<typeof codexAppSettings>;
+  configuredModel?: string;
+  claudeCountTokensUrl?: string;
+  codexTemplatePoints?: number;
+  globalPlugins?: Set<string>;
   provider: ProviderId;
   harnessVersion?: string;
   configRoots: string[];
@@ -358,6 +366,40 @@ function matchMcpAttribution(
   return { kind: 'unattributed' };
 }
 
+
+// Retain only scalar sizes; recorded tool definitions are session scenarios, not startup proof.
+function recordToolEstimate(
+  tools: Array<{ name: string; namespace?: string; codePoints?: number }>,
+  inventory: AuditComponent[], meta: Map<string, InternalComponentMeta>
+): void {
+  const servers = inventory.filter(c => c.category === 'mcp_server');
+  const names = new Set(servers.map(c => (c.details as McpServerDetails).serverName));
+  const builtins = new Set(['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'Task', 'Agent', 'Skill', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookEdit', 'ToolSearch', 'apply_patch', 'exec_command', 'write_stdin', 'update_plan', 'view_image']);
+  let system: number | undefined;
+  let mcp: number | undefined;
+  const serverSizes = new Map<string, number>();
+  const unique = new Map(tools.map(t => [`${t.namespace ?? ''}::${t.name}`, t]));
+  for (const t of unique.values()) {
+    if (t.codePoints === undefined) continue;
+    const probe = t.namespace ? `${t.namespace}__${t.name}` : t.name;
+    const attr = matchMcpAttribution(t.name, t.namespace, names);
+    if (probe.startsWith('mcp__') || attr.mcpServer) {
+      mcp = (mcp ?? 0) + t.codePoints;
+      if (attr.mcpServer) serverSizes.set(attr.mcpServer, (serverSizes.get(attr.mcpServer) ?? 0) + t.codePoints);
+    } else if (!t.namespace && builtins.has(t.name)) {
+      system = (system ?? 0) + t.codePoints;
+    }
+  }
+  const old = meta.get('__runtime_estimate__') ?? { componentId: '__runtime_estimate__' };
+  meta.set('__runtime_estimate__', { ...old, runtimeSystemToolsCodePoints: system, runtimeMcpCodePoints: mcp });
+  for (const [server, count] of serverSizes) {
+    const matching = servers.filter(c => (c.details as McpServerDetails).serverName === server);
+    if (matching.length !== 1) continue;
+    const id = matching[0]!.id;
+    meta.set(id, { ...meta.get(id), componentId: id, runtimeMcpCodePoints: count });
+  }
+}
+
 async function scanSkillsDirectory(
   provider: ProviderId,
   skillsDir: string,
@@ -525,6 +567,7 @@ async function scanSkillsDirectory(
     }
 
     const companions = await measureCompanionFilesSafe(cand.fullPath, authorizedRoots);
+    const description = frontmatterDescription(readRes.text, fm);
     const fmName = typeof fm.fields.name === 'string' ? sanitizeUntrustedScalar(fm.fields.name, 100) : safeName;
     const disableModelInvocation =
       typeof fm.fields['disable-model-invocation'] === 'boolean'
@@ -586,6 +629,8 @@ async function scanSkillsDirectory(
     });
     internalMeta.set(compId, {
       componentId: compId,
+      textCodePoints: [...readRes.text].length,
+      ...(description !== undefined ? { skillMetadataCodePoints: [...(typeof fm.fields.name === 'string' ? fm.fields.name : safeName), ...description].length } : {}),
       internalContentSha256: readRes.internalContentSha256,
       isSymlink: entryMeta.isSymlink,
       externalSymlinkTarget: false,
@@ -708,6 +753,7 @@ async function addInstructionFile(
   });
   internalMeta.set(compId, {
     componentId: compId,
+    textCodePoints: [...res.text].length,
     internalContentSha256: res.internalContentSha256,
   });
 }
@@ -817,6 +863,8 @@ async function scanMarkdownAgentsDir(
     });
     internalMeta.set(compId, {
       componentId: compId,
+      ...(fm.supported && typeof fm.fields.description === 'string'
+        ? { agentMetadataCodePoints: [...agentId, ...fm.fields.description].length } : {}),
       internalContentSha256: res.internalContentSha256,
     });
     addedIds.push(compId);
@@ -890,13 +938,20 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
     ...(workspace ? [{ scope: 'workspace' as const, filePath: path.join(workspace, '.codex', 'config.toml') }] : []),
   ];
 
+  let codexAppsConfig: CollectedProviderData['codexAppsConfig'];
+  let configuredModel: string | undefined;
+  let codexTemplatePoints: number | undefined;
+  const globalPlugins = new Set<string>();
   const parsedTomls: Array<{ scope: AuditScope; filePath: string; display: string; canonical?: string; data: JsonObject }> = [];
 
   for (const target of configTomlTargets) {
     const res = await readTextFileChecked(target.filePath, authorizedRoots);
     const display = sanitizeDisplayPath(target.filePath, displayOpts);
     if (res.missing) {
-      if (target.scope === 'user') missingSources.push(display);
+      if (target.scope === 'user') {
+        missingSources.push(display);
+        codexAppsConfig = codexAppSettings({});
+      }
       continue;
     }
     if (res.blockedSensitive) {
@@ -931,6 +986,7 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
 
     // Extract workspace trust & hook trust from user config.toml.
     if (target.scope === 'user') {
+      codexAppsConfig = codexAppSettings(parsed.data);
       const projects = asSafeObj(parsed.data.projects);
       if (projects && workspace) {
         for (const [projPath, val] of Object.entries(projects)) {
@@ -962,6 +1018,7 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
     for (const cfg of parsedTomls.filter((c) => c.scope === scope)) {
       const d = cfg.data;
       const model = asStr(d.model);
+      if (model && scope !== 'workspace') configuredModel = sanitizeUntrustedScalar(model, 80);
       const effort = asStr(d.model_reasoning_effort);
       const mp = asStr(d.model_provider);
       if (model || effort) {
@@ -1029,6 +1086,10 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
           const pObj = asSafeObj(rawP);
           if (pObj && typeof pObj.enabled === 'boolean') {
             pluginEnabledMap.set(pluginId, pObj.enabled);
+            if (scope !== 'workspace') {
+              if (pObj.enabled) globalPlugins.add(pluginId);
+              else globalPlugins.delete(pluginId);
+            }
           }
         }
       }
@@ -1063,6 +1124,21 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
           details,
         });
       }
+    }
+  }
+
+  // Read only the template for the configured model. A previous session may use a different model.
+  if (configuredModel) {
+    const file = path.join(codexHome, 'models_cache.json');
+    const modelRoots = await resolveAuthorizedRoots([codexHome]);
+    const meta = await inspectPathSafe(file, modelRoots);
+    if (meta.isFile && !meta.isSymlink && meta.withinAuthorizedRoot && (meta.fileBytes ?? 0) <= 8 * 1024 * 1024) {
+      const read = await readTextFileChecked(file, modelRoots);
+      const parsed = read.ok && read.text ? parseJsonSafe(read.text) : undefined;
+      const models = parsed?.ok ? asSafeObj(parsed.data)?.models : undefined;
+      const entry = Array.isArray(models) ? asSafeObj(models.find(m => asSafeObj(m)?.slug === configuredModel)) : undefined;
+      const template = asStr(asSafeObj(entry?.model_messages)?.instructions_template) || asStr(entry?.base_instructions);
+      if (template) codexTemplatePoints = [...template].length;
     }
   }
 
@@ -1411,12 +1487,18 @@ export async function collectCodexAudit(options: AuditOptions): Promise<Collecte
     displayOpts,
     sources,
     inventory,
-    diagnostics
+    diagnostics,
+    internalMeta
   );
+  if (runtimeFootprint.estimateCodePoints) {
+    internalMeta.set('__runtime_estimate__', { ...internalMeta.get('__runtime_estimate__'), componentId: '__runtime_estimate__', runtimeSystemCodePoints: runtimeFootprint.estimateCodePoints.system, runtimeToolsCodePoints: runtimeFootprint.estimateCodePoints.tools });
+    delete runtimeFootprint.estimateCodePoints;
+  }
   if (runtimeVersion && !harnessVersion) harnessVersion = runtimeVersion;
 
   return {
     provider: 'codex',
+    codexAppsConfig, configuredModel, codexTemplatePoints, globalPlugins,
     ...(harnessVersion ? { harnessVersion } : {}),
     configRoots: [
       sanitizeDisplayPath(codexHome, displayOpts),
@@ -1442,7 +1524,8 @@ async function collectCodexRuntime(
   displayOpts: { homeDir?: string; workspace?: string },
   staticSources: AuditSourceRecord[],
   inventory: AuditComponent[],
-  diagnostics: AuditDiagnostic[]
+  diagnostics: AuditDiagnostic[],
+  internalMeta: Map<string, InternalComponentMeta>
 ): Promise<{
   runtime: RuntimeAuditSection;
   runtimeFootprint: ObservedRuntimeFootprint;
@@ -1521,6 +1604,8 @@ async function collectCodexRuntime(
   let filesRead = 0;
   let runtimeVersion: string | undefined;
   let baseInstructionsBytes: number | undefined;
+  let baseInstructionsCodePoints: number | undefined;
+  let additionalToolsCodePoints: number | undefined;
   const disabledPluginIds = new Set<string>();
   let latestModel: string | undefined;
   let latestEffort: string | undefined;
@@ -1534,6 +1619,7 @@ async function collectCodexRuntime(
           observations.push(o);
           if (o.harnessVersion && !runtimeVersion) runtimeVersion = sanitizeUntrustedScalar(o.harnessVersion, 60);
           if (o.eventType === 'session_meta') {
+            baseInstructionsCodePoints ??= asNum(o.payload.baseInstructionsCodePoints);
             const bi = asNum(o.payload.baseInstructionsBytes);
             if (bi !== undefined && baseInstructionsBytes === undefined) baseInstructionsBytes = bi;
           } else if (o.eventType === 'turn_context') {
@@ -1589,9 +1675,11 @@ async function collectCodexRuntime(
         });
       }
     } else if (ev.details.kind === 'additional_tools') {
+      additionalToolsCodePoints = asNum(ev.details.totalSchemaCodePoints) ?? additionalToolsCodePoints;
       const totalB = asNum(ev.details.totalSchemaBytes);
       if (totalB !== undefined) totalAdditionalToolBytes = Math.max(totalAdditionalToolBytes, totalB);
       const detailsArr = Array.isArray(ev.details.toolDetails) ? ev.details.toolDetails : [];
+      recordToolEstimate(detailsArr.map(raw => { const t = asObj(raw); return { name: asStr(t?.name) ?? '', namespace: asStr(t?.namespace), codePoints: asNum(t?.schemaCodePoints) }; }).filter(t => t.name), inventory, internalMeta);
       for (const rawT of detailsArr) {
         const t = asObj(rawT);
         const name = asStr(t?.name);
@@ -1769,6 +1857,7 @@ async function collectCodexRuntime(
   const runtimeFootprint: ObservedRuntimeFootprint = {
     unit: 'serialized_json_utf8_bytes',
     provenance: exposedTools.length > 0 || baseInstructionsBytes !== undefined ? 'observed' : 'unavailable',
+    estimateCodePoints: { system: baseInstructionsCodePoints, tools: additionalToolsCodePoints },
     ...(exposedTools.length > 0 ? { codexAdditionalToolsCount: exposedTools.length } : {}),
     ...(totalAdditionalToolBytes > 0 ? { codexAdditionalToolsSchemaBytes: totalAdditionalToolBytes } : {}),
     ...(baseInstructionsBytes !== undefined ? { codexBaseInstructionsBytes: baseInstructionsBytes } : {}),
@@ -1786,6 +1875,7 @@ async function collectCodexRuntime(
     );
   }
 
+  const context = captureAuditContext(state, selection, observations, options, workspaceMatch);
   return {
     runtime: {
       status: 'observed',
@@ -1795,6 +1885,7 @@ async function collectCodexRuntime(
       ambiguous: selection.ambiguous,
       filesRead,
       timeRange: { firstObservedAt, lastObservedAt },
+      context,
       configModifiedAfterSession,
       ...(configModifiedAfterSession
         ? { configModifiedAfterSessionNote: 'At least one static config file has mtime > session lastActivityAt (filesystem timestamp discrepancy only; does not prove semantic config drift).' }
@@ -1844,6 +1935,9 @@ export async function collectClaudeAudit(options: AuditOptions): Promise<Collect
     'Static resolution cannot capture CLI flags (`--model`, `--mcp-config`) or transient shell environment overrides.',
   ];
 
+  let configuredModel: string | undefined;
+  let claudeCountTokensUrl = (options.env ?? process.env).ANTHROPIC_BASE_URL;
+  const globalPlugins = new Set<string>();
   let harnessVersion: string | undefined;
   let harnessTrust: ProviderTrustEvidence = { status: 'unknown' };
   const enabledMcpjsonSet = new Set<string>();
@@ -1962,6 +2056,7 @@ export async function collectClaudeAudit(options: AuditOptions): Promise<Collect
 
     // Routing fields (selective)
     const model = asStr(d.model);
+    if (model && (st.scope === 'user' || st.scope === 'managed')) configuredModel = sanitizeUntrustedScalar(model, 80);
     const effort = asStr(d.effortLevel) ?? (model ? asStr(asSafeObj(asSafeObj(d.modelSettings)?.[model])?.effortLevel) : undefined);
     if (model || effort) {
       routingDetails.modelOverrides.push({
@@ -1985,6 +2080,7 @@ export async function collectClaudeAudit(options: AuditOptions): Promise<Collect
           routingDetails.routingEnvVarNames.push(k);
         }
         if (k === 'ANTHROPIC_BASE_URL' && typeof settingsEnv[k] === 'string') {
+          if (st.scope === 'user' || st.scope === 'managed') claudeCountTokensUrl = settingsEnv[k] as string;
           const ep = sanitizeEndpoint(settingsEnv[k] as string);
           routingDetails.customEndpoint = { hasCustomBaseUrl: true, ...(ep.origin ? { origin: ep.origin } : {}), scope: st.scope };
         }
@@ -1995,7 +2091,13 @@ export async function collectClaudeAudit(options: AuditOptions): Promise<Collect
     const epMap = asSafeObj(d.enabledPlugins);
     if (epMap) {
       for (const [pid, val] of Object.entries(epMap)) {
-        if (typeof val === 'boolean') enabledPluginsMap.set(pid, val);
+        if (typeof val === 'boolean') {
+          enabledPluginsMap.set(pid, val);
+          if (st.scope === 'user' || st.scope === 'managed') {
+            if (val) globalPlugins.add(pid);
+            else globalPlugins.delete(pid);
+          }
+        }
       }
     }
 
@@ -2339,18 +2441,26 @@ export async function collectClaudeAudit(options: AuditOptions): Promise<Collect
     });
   }
 
+  for (const id of blockedPluginIds) globalPlugins.delete(id);
+
   // 7. On-demand runtime evidence collection
   const { runtime, runtimeFootprint, runtimeToolSchemas, runtimeVersion } = await collectClaudeRuntime(
     options,
     displayOpts,
     sources,
     inventory,
-    diagnostics
+    diagnostics,
+    internalMeta
   );
+  if (runtimeFootprint.estimateCodePoints) {
+    internalMeta.set('__runtime_estimate__', { ...internalMeta.get('__runtime_estimate__'), componentId: '__runtime_estimate__', runtimeSystemCodePoints: runtimeFootprint.estimateCodePoints.system, runtimeToolsCodePoints: runtimeFootprint.estimateCodePoints.tools });
+    delete runtimeFootprint.estimateCodePoints;
+  }
   if (runtimeVersion && !harnessVersion) harnessVersion = runtimeVersion;
 
   return {
     provider: 'claude',
+    configuredModel, globalPlugins, claudeCountTokensUrl,
     ...(harnessVersion ? { harnessVersion } : {}),
     configRoots: [
       sanitizeDisplayPath(configDir, displayOpts),
@@ -2376,7 +2486,8 @@ async function collectClaudeRuntime(
   displayOpts: { homeDir?: string; workspace?: string },
   staticSources: AuditSourceRecord[],
   inventory: AuditComponent[],
-  diagnostics: AuditDiagnostic[]
+  diagnostics: AuditDiagnostic[],
+  internalMeta: Map<string, InternalComponentMeta>
 ): Promise<{
   runtime: RuntimeAuditSection;
   runtimeFootprint: ObservedRuntimeFootprint;
@@ -2511,8 +2622,10 @@ async function collectClaudeRuntime(
     shapeHash: string;
     hasToolsField: boolean;
     toolsTotalBytes: number;
-    tools: Array<{ name: string; loadingMode: 'eager' | 'deferred' | 'placeholder' | 'unknown'; schemaBytes: number; schemaSha256?: string }>;
+    tools: Array<{ name: string; loadingMode: 'eager' | 'deferred' | 'placeholder' | 'unknown'; schemaBytes: number; schemaCodePoints?: number; schemaSha256?: string }>;
     systemBlockBytes?: number[];
+    systemCodePoints?: number;
+    toolsTotalCodePoints?: number;
     sourceKey: string;
   }
 
@@ -2557,6 +2670,7 @@ async function collectClaudeRuntime(
         name: sanitizeUntrustedScalar(name, 100),
         loadingMode,
         schemaBytes: asNum(o?.schemaBytes) ?? 0,
+        schemaCodePoints: asNum(o?.schemaCodePoints),
         ...(asStr(o?.schemaSha256) ? { schemaSha256: asStr(o?.schemaSha256) } : {}),
       });
     }
@@ -2567,6 +2681,8 @@ async function collectClaudeRuntime(
       shapeHash: sh,
       hasToolsField,
       toolsTotalBytes: asNum(ev.details.toolsTotalBytes) ?? 0,
+      systemCodePoints: asNum(ev.details.systemCodePoints),
+      toolsTotalCodePoints: asNum(ev.details.toolsTotalCodePoints),
       tools,
       ...(sysBlocks ? { systemBlockBytes: sysBlocks } : {}),
       sourceKey: ev.sourceKey,
@@ -2788,6 +2904,7 @@ async function collectClaudeRuntime(
 
   // Latest shape counts by loadingMode
   const latestShape = latestShapeHash ? shapesByHash.get(latestShapeHash) : undefined;
+  if (latestShape) recordToolEstimate(latestShape.tools.map(t => ({ name: t.name, codePoints: t.schemaCodePoints })), inventory, internalMeta);
   let eagerCount = 0;
   let deferredCount = 0;
   let placeholderCount = 0;
@@ -2936,6 +3053,7 @@ async function collectClaudeRuntime(
   const runtimeFootprint: ObservedRuntimeFootprint = {
     unit: 'serialized_json_utf8_bytes',
     provenance: shapesByHash.size > 0 ? 'observed' : 'unavailable',
+    estimateCodePoints: { system: latestShape?.systemCodePoints, tools: latestShape?.hasToolsField ? latestShape.toolsTotalCodePoints : undefined },
     ...(shapesByHash.size > 0 ? { distinctShapesCount: shapesByHash.size } : {}),
     ...(totalApiRequestsObserved > 0 ? { totalApiRequestsObserved } : {}),
     ...(latestShape && latestShape.hasToolsField
@@ -2998,6 +3116,7 @@ async function collectClaudeRuntime(
       ambiguous: selection.ambiguous,
       filesRead,
       timeRange: { firstObservedAt, lastObservedAt },
+      context: captureAuditContext(state, selection, observations, options, workspaceMatch),
       configModifiedAfterSession,
       ...(configModifiedAfterSession
         ? { configModifiedAfterSessionNote: 'At least one static config file has mtime > session lastActivityAt (filesystem timestamp discrepancy only; does not prove semantic config drift).' }
